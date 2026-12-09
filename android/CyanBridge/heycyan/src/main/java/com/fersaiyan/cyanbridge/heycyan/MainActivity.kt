@@ -45,10 +45,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             val service = GlassesService.current
             val glasses = service?.glasses
-            var savedFiles by remember { mutableStateOf(emptyList<String>()) }
+            var savedFiles by remember { mutableStateOf(emptyList<File>()) }
             LaunchedEffect(service) {
                 if (service == null) savedFiles = withContext(Dispatchers.IO) {
-                    LocalMediaStore(File(noBackupFilesDir, "glasses-media")).files()
+                    LocalMediaStore(File(noBackupFilesDir, "glasses-media")).entries()
                 }
             }
             MaterialTheme {
@@ -100,7 +100,19 @@ class MainActivity : ComponentActivity() {
                         }
                         val local = glasses?.media?.local ?: savedFiles
                         if (local.isNotEmpty()) item { Text("Guardados no Android") }
-                        items(local) { name -> Text(name) }
+                        items(local) { file -> Text(file.name) }
+                        item {
+                            McpSharePanel(
+                                local,
+                                PhoneSnapshot(
+                                    connected = glasses?.connected == true,
+                                    battery = glasses?.media?.battery,
+                                    automatic = glasses?.media?.automatic == true,
+                                    syncing = glasses?.media?.syncing == true,
+                                    localCount = local.size,
+                                ),
+                            )
+                        }
                     }
                 }
             }

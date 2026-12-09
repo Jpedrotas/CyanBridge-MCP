@@ -28,7 +28,7 @@ class MediaImportTest {
         assertEquals(0, LocalMediaStore(root).reconcile("device-a", source))
         assertEquals(3, source.opens.size)
         assertEquals(3, LocalMediaStore(root).reconcile("device-b", source))
-        assertEquals(6, store.files().size)
+        assertEquals(6, store.entries().map { it.name }.size)
     }
 
     @Test
@@ -40,13 +40,13 @@ class MediaImportTest {
             store.reconcile("device", interrupted)
             fail("Expected an incomplete transfer")
         } catch (_: IOException) {
-            assertEquals(listOf(photo.name), store.files())
+            assertEquals(listOf(photo.name), store.entries().map { it.name })
             assertFalse(root.walkTopDown().any { it.name == ".partial" })
         }
         val retry = FakeGlasses(listOf(photo, video))
         assertEquals(1, LocalMediaStore(root).reconcile("device", retry))
         assertEquals(listOf(video), retry.opens)
-        assertEquals(setOf(photo.name, video.name), store.files().toSet())
+        assertEquals(setOf(photo.name, video.name), store.entries().map { it.name }.toSet())
     }
 
     @Test
@@ -56,9 +56,9 @@ class MediaImportTest {
         val captureAt = System.nanoTime()
         val fakeGlasses = FakeGlasses(listOf(photo), bytes = bytes)
         assertEquals(1, store.reconcile("device", fakeGlasses, progress = { _, _, _ ->
-            assertTrue(store.files().isEmpty())
+            assertTrue(store.entries().map { it.name }.isEmpty())
         }))
-        assertEquals(listOf(photo.name), store.files())
+        assertEquals(listOf(photo.name), store.entries().map { it.name })
         println("Simulated capture to local catalogue (2 MiB): ${(System.nanoTime() - captureAt) / 1_000_000.0} ms")
     }
 

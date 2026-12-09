@@ -50,13 +50,15 @@ internal class MediaSession(context: Context) {
         private set
     var available by mutableStateOf<List<String>>(emptyList())
         private set
-    var local by mutableStateOf<List<String>>(emptyList())
+    var local by mutableStateOf<List<File>>(emptyList())
+        private set
+    var syncing by mutableStateOf(false)
         private set
     var transfer by mutableStateOf("Sincronização automática desativada.")
         private set
 
     init {
-        scope.launch { local = withContext(Dispatchers.IO) { store.files() } }
+        scope.launch { local = withContext(Dispatchers.IO) { store.entries() } }
     }
 
     fun request() { requested.trySend(Unit) }
@@ -111,6 +113,7 @@ internal class MediaSession(context: Context) {
                     val shouldImport = automatic && now >= nextAttempt &&
                         (capture || (hasMedia && (current != lastImported || now - lastSuccessful >= 120_000L)))
                     if (manual || shouldImport) {
+                        syncing = true
                         try {
                             val count = transferLock.withLock { import(device, sdk) }
                             transfer = "$count ficheiros novos guardados."
@@ -125,7 +128,8 @@ internal class MediaSession(context: Context) {
                             Log.w("HeyCyanMedia", "Falha na etapa $stage: ${error.javaClass.simpleName}")
                             nextAttempt = SystemClock.elapsedRealtime() + 30_000
                         } finally {
-                            if (isActive) local = withContext(Dispatchers.IO) { store.files() }
+                            syncing = false
+                            if (isActive) local = withContext(Dispatchers.IO) { store.entries() }
                         }
                     }
                     manual = false

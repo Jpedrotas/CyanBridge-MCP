@@ -51,10 +51,10 @@ internal class MediaDownload(
 
 /** App-private catalogue. A committed file is visible only after a same-directory atomic rename. */
 internal class LocalMediaStore(private val directory: File) {
-    fun files(): List<String> = directory.listFiles().orEmpty().filter(File::isDirectory)
+    fun entries(): List<File> = directory.listFiles().orEmpty().filter(File::isDirectory)
         .flatMap { device -> device.listFiles().orEmpty().filter(File::isDirectory) }
         .flatMap { item -> item.listFiles().orEmpty().filter { it.isFile && it.name != ".partial" } }
-        .sortedByDescending(File::lastModified).map(File::getName)
+        .sortedByDescending(File::lastModified)
 
     suspend fun reconcile(
         device: String,

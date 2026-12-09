@@ -18,17 +18,15 @@ O Android exige `INTERNET` para abrir o socket HTTP dos óculos, mesmo que o des
 
 A variante não inicializa serviços de conta, telemetria, upload ou autenticação HeyCyan. O serviço tem exportação Android desativada e o utilizador pode terminá-lo pela interface ou pela notificação. Quando o Android exige a aprovação do primeiro hotspot, confirme-a com a app visível. Em Android 12, o pedido à plataforma usa a permissão de localização exigida pelo Wi-Fi, sem recolher coordenadas.
 
-## Interface para um servidor MCP futuro
+## Partilha com CyanBridge-MCP
 
-`GlassesMediaSource` isola a origem de media do importador. `LocalMediaStore` só publica no catálogo local após o commit atómico. Um futuro adaptador MCP pode partir desse ponto e exportar apenas itens que o utilizador selecionar, com um identificador opaco estável e autorização por cliente e item. O servidor deve ser separado e optativo, com revogação. A app ainda não abre um servidor, aceita comandos remotos ou faz upload.
-
-Um servidor local pode usar MCP por stdio quando suportado pelo cliente. Uma ligação remota com ChatGPT ou RoboCodexAI requer um destino autorizado, autenticação, TLS e consentimento explícito para os ficheiros. A partilha deve excluir caminhos locais, endereços BLE e localização por omissão.
+O servidor Python separado recebe apenas o ficheiro escolhido pelo utilizador, ou um snapshot de estado enviado manualmente. A partilha usa HTTPS com certificado identificado pela impressão digital e token próprio do telefone. A biblioteca Android permanece a fonte principal. Consulte a [instalação, ferramentas e compatibilidade](../mcp-server/README.md).
 
 ## Latência da fotografia
 
 A deteção por notificação BLE pode acordar a sessão imediatamente quando esta está ociosa. Sem a notificação, a consulta seguinte começa após até 5 s de espera mais o tempo da consulta anterior ou de outro trabalho da sessão. Após deteção há uma janela de até 3 s para o anúncio do hotspot, a ligação Wi-Fi e eventual aprovação humana, 2 s de espera do servidor dos óculos, a leitura do índice, a transferência e a escrita atómica. O limite do pedido de rede é 28 s. Estes valores descrevem o código, e não medições de hardware.
 
-O teste JVM de captura simulada mede apenas a etapa local com um ficheiro de 2 MiB em memória. A medição real deverá registar, por fotografia e com relógio monotónico, a captura física, a notificação ou deteção BLE, a disponibilidade Wi-Fi, o primeiro byte, o commit local, a autorização de partilha e a primeira leitura pelo cliente ChatGPT. Reporte mediana e p95 para sessões com e sem aprovação de rede prévia. A latência até ao ChatGPT permanece por medir porque o servidor MCP, a exportação e os ensaios com óculos físicos ainda estão pendentes.
+O teste JVM de captura simulada mede apenas a etapa local com um ficheiro de 2 MiB em memória. A medição real deverá registar, por fotografia e com relógio monotónico, a captura física, a notificação ou deteção BLE, a disponibilidade Wi-Fi, o primeiro byte, o commit local, a autorização de partilha e a primeira leitura pelo cliente ChatGPT. Reporte mediana e p95 para sessões com e sem aprovação de rede prévia. A latência até ao ChatGPT permanece por medir porque a integração alojada e os ensaios com óculos físicos ainda não foram executados. O [ensaio local MCP](../mcp-server/README.md#verificar) mede separadamente a importação, a publicação HTTPS e a recuperação pelo cliente.
 
 ## Build e verificações
 

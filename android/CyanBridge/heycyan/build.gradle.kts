@@ -17,6 +17,7 @@ android {
         versionName = "0.1.0"
     }
     buildFeatures { compose = true }
+    sourceSets.named("debug") { assets.srcDir("src/test/resources") }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

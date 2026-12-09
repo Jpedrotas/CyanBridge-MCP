@@ -56,10 +56,19 @@ internal class LocalMediaStore(private val directory: File) {
         .flatMap { item -> item.listFiles().orEmpty().filter { it.isFile && it.name != ".partial" } }
         .sortedByDescending(File::lastModified)
 
+    fun owns(file: File): Boolean {
+        val root = directory.absoluteFile.toPath().normalize()
+        val path = file.absoluteFile.toPath().normalize()
+        if (!path.startsWith(root) || root.relativize(path).nameCount != 3 || file.name.startsWith('.')) return false
+        val expected = directory.canonicalFile.toPath().resolve(root.relativize(path))
+        return file.isFile && file.canonicalFile.toPath() == expected
+    }
+
     suspend fun reconcile(
         device: String,
         source: GlassesMediaSource,
         onListed: suspend (List<RemoteMedia>) -> Unit = {},
+        onCommitted: suspend (File) -> Unit = {},
         progress: suspend (String, Long, Long) -> Unit = { _, _, _ -> },
     ): Int {
         val scope = currentCoroutineContext()
@@ -101,6 +110,7 @@ internal class LocalMediaStore(private val directory: File) {
                 scope.ensureActive()
                 if (!partial.renameTo(target)) throw IOException("commit")
                 imported++
+                onCommitted(target)
             } finally {
                 partial.delete()
             }

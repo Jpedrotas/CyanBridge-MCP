@@ -45,18 +45,20 @@ internal class HeyCyanConnection(private val context: Context) {
         private set
     val media = MediaSession(context)
     private var selectedAddress: String? = null
+    private var retryTarget: NearbyGlasses? = null
+    private var retriesRemaining = 0
     private val broadcasts = LocalBroadcastManager.getInstance(context)
     private val scanTimeout = Runnable { stopScan() }
+    private val retry = Runnable { retryTarget?.let(::connectSelected) }
     private val connectionTimeout = Runnable {
-        disconnect()
-        status = "A ligação demorou demasiado. Tente novamente."
+        disconnectSdk()
+        retryConnection()
     }
 
     private val receiver = object : QCBluetoothCallbackCloneReceiver() {
         override fun connectStatue(device: BluetoothDevice?, connected: Boolean) {
             if (connected || !active || (device != null && device.address != selectedAddress)) return
-            clearConnection()
-            status = "Óculos desligados."
+            retryConnection()
         }
 
         override fun onCharacteristicChange(address: String?, uuid: String?, data: ByteArray?) {
@@ -71,12 +73,13 @@ internal class HeyCyanConnection(private val context: Context) {
                 LargeDataHandler.getInstance().initEnable()
                 manager?.isReady = true
                 connected = true
-                found.firstOrNull { it.address == selectedAddress }?.let(media::start)
+                retryTarget?.let(media::start)
+                retriesRemaining = 3
                 main.removeCallbacks(connectionTimeout)
                 status = "Ligação Bluetooth estabelecida."
             } catch (_: RuntimeException) {
-                disconnect()
-                status = "Os serviços Bluetooth dos óculos não ficaram disponíveis."
+                disconnectSdk()
+                retryConnection()
             }
         }
     }
@@ -111,6 +114,9 @@ internal class HeyCyanConnection(private val context: Context) {
 
     fun scan() {
         if (scanning || active) return
+        main.removeCallbacks(retry)
+        retryTarget = null
+        retriesRemaining = 0
         if (!hasPermissions()) {
             permissionDenied()
             return
@@ -145,8 +151,16 @@ internal class HeyCyanConnection(private val context: Context) {
 
     fun connect(device: NearbyGlasses) {
         if (active || device !in found) return
+        main.removeCallbacks(retry)
+        retryTarget = device
+        retriesRemaining = 0
+        connectSelected(device)
+    }
+
+    private fun connectSelected(device: NearbyGlasses) {
         stopScan()
         if (!hasPermissions()) {
+            disconnect()
             permissionDenied()
             return
         }
@@ -158,18 +172,38 @@ internal class HeyCyanConnection(private val context: Context) {
             main.postDelayed(connectionTimeout, 20_000)
             sdk.connectDirectly(device.address)
         } catch (_: RuntimeException) {
-            disconnect()
-            status = "Não foi possível ligar aos óculos."
+            disconnectSdk()
+            retryConnection()
         }
     }
 
-    fun disconnect() {
+    private fun retryConnection() {
         clearConnection()
+        main.removeCallbacks(retry)
+        if (retryTarget == null || retriesRemaining == 0) {
+            retryTarget = null
+            status = "Ligação interrompida. Selecione os óculos para tentar novamente."
+            return
+        }
+        val wait = when (retriesRemaining--) { 3 -> 3_000L; 2 -> 10_000L; else -> 25_000L }
+        status = "Ligação interrompida. A tentar restabelecer o Bluetooth…"
+        main.postDelayed(retry, wait)
+    }
+
+    fun disconnect() {
+        main.removeCallbacks(retry)
+        retryTarget = null
+        retriesRemaining = 0
+        clearConnection()
+        disconnectSdk()
+        status = "Óculos desligados."
+    }
+
+    private fun disconnectSdk() {
         runCatching {
             manager?.setNeedConnect(false)
             manager?.disconnect()
         }
-        status = "Óculos desligados."
     }
 
     fun close() {

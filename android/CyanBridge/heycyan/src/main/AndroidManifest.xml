@@ -24,6 +24,11 @@
         tools:replace="android:allowBackup"
         tools:remove="android:requestLegacyExternalStorage">
         <service android:name=".GlassesService" android:exported="false" android:foregroundServiceType="connectedDevice" />
+        <provider
+            android:name=".ChatGptPhotoProvider"
+            android:authorities="${applicationId}.chatgpt-photo"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

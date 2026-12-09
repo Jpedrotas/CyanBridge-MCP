@@ -10,19 +10,38 @@ import android.os.IBinder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /** A user-started, non-sticky connected-device session. Service lifetime owns BLE and downloads. */
 class GlassesService : Service() {
     internal lateinit var glasses: HeyCyanConnection
         private set
 
+    internal lateinit var mcp: DeviceMcpSession
+        private set
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     override fun onCreate() {
         super.onCreate()
         glasses = HeyCyanConnection(applicationContext)
+        mcp = DeviceMcpSession(applicationContext)
+        glasses.media.onCommitted = mcp::committed
+        scope.launch {
+            snapshotFlow {
+                PhoneSnapshot(glasses.connected, glasses.media.battery, glasses.media.automatic,
+                    glasses.media.syncing, glasses.media.local.size)
+            }.collect(mcp::snapshot)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
+            mcp.stop()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -44,11 +63,13 @@ class GlassesService : Service() {
             .build()
         startForeground(1, notification)
         current = this
-        glasses.scan()
+        if (intent?.action != "mcp") glasses.scan()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        mcp.close()
+        scope.cancel()
         current = null
         glasses.close()
         super.onDestroy()

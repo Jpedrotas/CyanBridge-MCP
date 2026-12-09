@@ -3,6 +3,7 @@ package com.fersaiyan.cyanbridge.heycyan
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -19,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -99,9 +101,19 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         val local = glasses?.media?.local ?: savedFiles
+                        if (glasses != null && applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) item {
+                            TextButton(onClick = glasses.media::addTestPhoto) { Text("Adicionar imagem de teste") }
+                        }
                         if (local.isNotEmpty()) item { Text("Guardados no Android") }
                         items(local) { file -> Text(file.name) }
                         item {
+                            PixelMcpPanel(
+                                session = service?.mcp,
+                                files = local,
+                                onStart = { startSession("mcp") },
+                            )
+                        }
+                        if (service?.mcp?.mode == DeviceMcpMode.MANUAL) item {
                             McpSharePanel(
                                 local,
                                 PhoneSnapshot(
@@ -136,9 +148,9 @@ class MainActivity : ComponentActivity() {
         if (missing.isEmpty()) startSession() else requestPermissions.launch(missing.toTypedArray())
     }
 
-    private fun startSession() {
+    private fun startSession(action: String? = null) {
         try {
-            startForegroundService(Intent(this, GlassesService::class.java))
+            startForegroundService(Intent(this, GlassesService::class.java).setAction(action))
         } catch (_: IllegalStateException) {
             message = "Abra a aplicação para iniciar a sessão dos óculos."
         } catch (_: SecurityException) {

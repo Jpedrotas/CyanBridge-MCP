@@ -32,8 +32,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class MediaCounts(val photos: Int, val videos: Int, val audio: Int)
 
-internal class MediaSession(context: Context) {
+internal class MediaSession(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    var onCommitted: (File) -> Unit = {}
     private val store = LocalMediaStore(File(context.noBackupFilesDir, "glasses-media"))
     private val hotspot = GlassesHotspot(context)
     private val photoHint = Channel<Unit>(Channel.CONFLATED)
@@ -59,6 +60,27 @@ internal class MediaSession(context: Context) {
 
     init {
         scope.launch { local = withContext(Dispatchers.IO) { store.entries() } }
+    }
+
+    fun addTestPhoto() {
+        scope.launch {
+            runCatching {
+                val name = "cyanbridge-pixel-test.png"
+                val item = checkNotNull(RemoteMedia.parse("/files/$name", "/files/"))
+                transferLock.withLock {
+                    withContext(Dispatchers.IO) {
+                        val image = context.assets.open(name).use { it.readBytes() }
+                        val fixture = object : GlassesMediaSource {
+                            override fun list() = listOf(item)
+                            override fun open(item: RemoteMedia) =
+                                MediaDownload(image.inputStream(), image.size.toLong())
+                        }
+                        store.reconcile("cyanbridge-test", fixture)
+                        store.entries()
+                    }
+                }
+            }.onSuccess { local = it }
+        }
     }
 
     fun request() { requested.trySend(Unit) }
@@ -211,6 +233,8 @@ internal class MediaSession(context: Context) {
                         var lastProgress = 0L
                         store.reconcile(device.address, source, onListed = { items ->
                             withContext(Dispatchers.Main.immediate) { available = items.map(RemoteMedia::name) }
+                        }, onCommitted = { file ->
+                            withContext(Dispatchers.Main.immediate) { onCommitted(file) }
                         }) { name, copied, total ->
                             val now = SystemClock.elapsedRealtime()
                             if (copied == 0L || now - lastProgress >= 250) {

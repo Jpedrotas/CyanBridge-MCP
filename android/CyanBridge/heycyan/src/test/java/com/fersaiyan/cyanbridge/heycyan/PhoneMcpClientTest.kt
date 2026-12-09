@@ -50,28 +50,37 @@ class PhoneMcpClientTest {
         val requests = AtomicInteger()
         val body = AtomicReference<ByteArray>()
         val auth = AtomicReference<String>()
-        val executor = Executors.newSingleThreadExecutor()
-        val handling = executor.submit {
-            while (requests.get() == 0) {
-                try {
-                    (server.accept() as SSLSocket).use { socket ->
-                        socket.soTimeout = 5_000
-                        val input = socket.inputStream.buffered()
-                        assertEquals("POST /ingest/media HTTP/1.1", input.line())
-                        val headers = generateSequence { input.line().takeIf(String::isNotEmpty) }
-                            .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
-                        auth.set(headers["authorization"])
-                        body.set(input.readNBytes(checkNotNull(headers["content-length"]).toInt()))
-                        socket.outputStream.write("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                        socket.outputStream.flush()
-                        requests.incrementAndGet()
+        val executor = Executors.newCachedThreadPool()
+        val completed = java.util.concurrent.CountDownLatch(1)
+        executor.submit {
+            while (!server.isClosed) {
+                val socket = try {
+                    server.accept() as SSLSocket
+                } catch (_: java.net.SocketException) {
+                    break
+                }
+                executor.submit {
+                    try {
+                        socket.use {
+                            socket.soTimeout = 2_500
+                            val input = socket.inputStream.buffered()
+                            assertEquals("POST /ingest/media HTTP/1.1", input.line())
+                            val headers = generateSequence { input.line().takeIf(String::isNotEmpty) }
+                                .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+                            auth.set(headers["authorization"])
+                            body.set(input.readNBytes(checkNotNull(headers["content-length"]).toInt()))
+                            socket.outputStream.write("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            socket.outputStream.flush()
+                            requests.incrementAndGet()
+                            completed.countDown()
+                        }
+                    } catch (_: SSLException) {
+                        // The client aborts before sending HTTP on a pin or hostname mismatch.
+                    } catch (_: EOFException) {
+                        // A hostname mismatch may close after completing the handshake.
+                    } catch (_: SocketTimeoutException) {
+                        // The client may leave an abandoned handshake open briefly.
                     }
-                } catch (_: SSLException) {
-                    // The client aborts before sending HTTP on a pin or hostname mismatch.
-                } catch (_: EOFException) {
-                    // A hostname mismatch may close after completing the handshake.
-                } catch (_: SocketTimeoutException) {
-                    // The client may leave an abandoned handshake open briefly.
                 }
             }
         }
@@ -87,7 +96,7 @@ class PhoneMcpClientTest {
             }
             assertEquals(0, requests.get())
             PhoneMcpClient("https://localhost:$port", token, fingerprint).share(file)
-            handling.get(6, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(completed.await(6, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals(1, requests.get())
             assertEquals("Bearer $token", auth.get())
             assertArrayEquals(file.readBytes(), body.get())

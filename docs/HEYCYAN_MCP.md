@@ -20,6 +20,8 @@ A variante não inicializa serviços de conta, telemetria, upload ou autenticaç
 
 ## Partilha com CyanBridge-MCP
 
+O [modo MCP integrado no Pixel](HEYCYAN_PIXEL_MCP.md) usa o catálogo Android diretamente. O servidor Python abaixo continua disponível como alternativa.
+
 O servidor Python separado recebe apenas o ficheiro escolhido pelo utilizador, ou um snapshot de estado enviado manualmente. A partilha usa HTTPS com certificado identificado pela impressão digital e token próprio do telefone. A biblioteca Android permanece a fonte principal. Consulte a [instalação, ferramentas e compatibilidade](../mcp-server/README.md).
 
 ## Latência da fotografia

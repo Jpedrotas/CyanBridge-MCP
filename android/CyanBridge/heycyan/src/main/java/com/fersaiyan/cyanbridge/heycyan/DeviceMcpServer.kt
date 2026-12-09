@@ -14,6 +14,7 @@ internal class DeviceMcpServer(
     private val token: String,
     private val protocol: DeviceMcpProtocol,
     private val unexpired: () -> Boolean = { true },
+    private val onResponse: (Long, Int) -> Unit = { _, _ -> },
 ) : AutoCloseable {
     private val listener = ServerSocket().apply {
         bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), 0), 4)
@@ -45,6 +46,7 @@ internal class DeviceMcpServer(
     }
 
     private fun handle(socket: Socket) {
+        val started = System.nanoTime()
         val input = socket.getInputStream().buffered()
         val request = input.line()?.split(' ') ?: return
         if (request.size != 3 || request[1] != "/mcp" || request[2] != "HTTP/1.1") {
@@ -75,10 +77,16 @@ internal class DeviceMcpServer(
         DataInputStream(input).readFully(body)
         val response = protocol.handle(body.decodeToString())
         if (!unexpired()) return reply(socket, 403)
-        if (response == null) reply(socket, 202) else reply(socket, 200, response.toString())
+        if (response == null) {
+            reply(socket, 202)
+        } else {
+            val encoded = response.toString().toByteArray()
+            reply(socket, 200, encoded)
+            onResponse((System.nanoTime() - started) / 1_000_000, encoded.size)
+        }
     }
 
-    private fun reply(socket: Socket, status: Int, json: String = "") {
+    private fun reply(socket: Socket, status: Int, bytes: ByteArray = byteArrayOf()) {
         val text = when (status) {
             200 -> "OK"
             202 -> "Accepted"
@@ -88,7 +96,6 @@ internal class DeviceMcpServer(
             404 -> "Not Found"
             else -> "Method Not Allowed"
         }
-        val bytes = json.toByteArray()
         val output = socket.getOutputStream()
         output.write(
             ("HTTP/1.1 $status $text\r\n" +

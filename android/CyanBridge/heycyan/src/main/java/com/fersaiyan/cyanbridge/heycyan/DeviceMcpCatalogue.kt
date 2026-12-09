@@ -60,7 +60,7 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
         }
     }
 
-    fun content(id: String?): JsonObject {
+    fun content(id: String?, maxBytes: Int = Int.MAX_VALUE): JsonObject {
         val selection = synchronized(this) {
             if (id == null) approved.entries.filter { it.value.mime.startsWith("image/") }
                 .maxWithOrNull(compareBy<Map.Entry<String, Approved>> { it.value.source }.thenBy { it.key })
@@ -68,6 +68,7 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
             else approved[id]?.let { id to it }
         } ?: error("No matching item in the shared catalogue")
         val (key, item) = selection
+        require(item.size <= maxBytes)
         check(store.owns(item.file) && item.file.lastModified() == item.source && item.file.length() == item.size)
         val data = item.file.inputStream().use { input ->
             val bytes = ByteArray(item.size.toInt())

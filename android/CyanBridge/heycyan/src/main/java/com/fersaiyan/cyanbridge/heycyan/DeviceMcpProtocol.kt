@@ -2,7 +2,10 @@ package com.fersaiyan.cyanbridge.heycyan
 
 import kotlinx.serialization.json.*
 
-internal class DeviceMcpProtocol(private val catalogue: DeviceMcpCatalogue) {
+internal class DeviceMcpProtocol(
+    private val catalogue: DeviceMcpCatalogue,
+    private val maxMediaBytes: Int = Int.MAX_VALUE,
+) {
     fun handle(body: String): JsonObject? {
         val request = runCatching { Json.parseToJsonElement(body) }.getOrNull()
             ?: return error(JsonNull, -32700, "Parse error")
@@ -43,7 +46,7 @@ internal class DeviceMcpProtocol(private val catalogue: DeviceMcpCatalogue) {
         if (name == "get_media" || name == "get_latest_photo") {
             val id = if (name == "get_media") args["media_id"]?.jsonPrimitive?.contentOrNull
                 ?.takeIf { Regex("[0-9a-f]{64}").matches(it) } ?: throw IllegalArgumentException() else null
-            return runCatching { catalogue.content(id) }.fold(
+            return runCatching { catalogue.content(id, maxMediaBytes) }.fold(
                 onSuccess = { buildJsonObject { putJsonArray("content") { add(it) } } },
                 onFailure = { buildJsonObject {
                     put("isError", true)

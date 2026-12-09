@@ -27,8 +27,10 @@ internal class DeviceMcpSession(private val context: Context) {
     private val catalogue = DeviceMcpCatalogue(LocalMediaStore(File(context.noBackupFilesDir, "glasses-media")))
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var server: DeviceMcpServer? = null
+    @Volatile private var server: DeviceMcpServer? = null
     private var expiration: Job? = null
+    @Volatile private var deadline = 0L
+    val tunnel = AndroidTunnelSession(context, catalogue) { server != null && SystemClock.elapsedRealtime() < deadline }
 
     var mode by mutableStateOf(DeviceMcpMode.PRIVATE)
         private set
@@ -47,9 +49,10 @@ internal class DeviceMcpSession(private val context: Context) {
         try {
             val sessionToken = newToken()
             val expiresAt = SystemClock.elapsedRealtime() + 30 * 60_000
-            val localServer = DeviceMcpServer(sessionToken, DeviceMcpProtocol(catalogue)) {
+            val localServer = DeviceMcpServer(sessionToken, DeviceMcpProtocol(catalogue), unexpired = {
                 SystemClock.elapsedRealtime() < expiresAt
-            }
+            })
+            deadline = expiresAt
             server = localServer
             catalogue.setMode(value)
             mode = value
@@ -80,6 +83,8 @@ internal class DeviceMcpSession(private val context: Context) {
     }
 
     fun stop() {
+        deadline = 0
+        tunnel.disconnect()
         catalogue.setMode(DeviceMcpMode.PRIVATE)
         ChatGptPhotoProvider.revoke(context)
         runCatching { server?.close() }
@@ -95,6 +100,7 @@ internal class DeviceMcpSession(private val context: Context) {
 
     fun close() {
         stop()
+        tunnel.close()
         scope.cancel()
     }
 

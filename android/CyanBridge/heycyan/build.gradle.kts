@@ -17,7 +17,7 @@ android {
         versionName = "0.1.0"
     }
     buildFeatures { compose = true }
-    sourceSets.named("debug") { assets.srcDir("src/test/resources") }
+    sourceSets.named("test") { resources.srcDir("src/main/assets") }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -41,6 +41,7 @@ kotlin.sourceSets.named("main") {
 }
 
 dependencies {
+    implementation(files("libs/secure-mcp-tunnel.aar"))
     implementation(files("../app/libs/glasses_sdk_20250723_v01.aar"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

@@ -66,6 +66,7 @@ internal fun PixelMcpPanel(session: DeviceMcpSession?, files: List<File>, onStar
         }) { Text("Terminar partilha") }
     }
 
+    OpenAiTunnelPanel(session)
     if (message.isNotEmpty()) Text(message)
     if (assistedConsent) AlertDialog(
         onDismissRequest = { assistedConsent = false },

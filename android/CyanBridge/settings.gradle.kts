@@ -35,3 +35,5 @@ val heycyanCoreDir = file("../../heycyan-core")
 if (heycyanCoreDir.exists()) {
     includeBuild(heycyanCoreDir)
 }
+
+include(":heycyan")

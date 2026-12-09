@@ -1,36 +1,45 @@
 # CyanBridge HeyCyan para Android
 
-O módulo `:heycyan` instala-se como `com.fersaiyan.cyanbridge.heycyan` em Android 12 ou superior. A app original continua em `:app`. O módulo dedicado usa o SDK BLE HeyCyan já incluído no repositório, procura anúncios compatíveis e estabelece ligação apenas após seleção no ecrã. Não requer conta, não declara permissão de Internet e não inclui o Myvu. O emparelhamento e a compatibilidade dependem do firmware e do dispositivo. Esta fase não altera a autenticação dos óculos nem inclui um fluxo de desbloqueio para firmware que exija ativação.
+O módulo `:heycyan` instala-se como `com.fersaiyan.cyanbridge.heycyan` em Android 12 ou superior. A app original continua em `:app`. O módulo dedicado usa o SDK BLE HeyCyan já incluído no repositório, sem integração Myvu ou conta HeyCyan.
 
-## Compilação e testes
+## Sessão e sincronização
 
-A partir de `android/CyanBridge`, com JDK 21 e Android SDK 37.1:
+1. Abra a app, autorize os dispositivos próximos e selecione os óculos. A app mantém a sessão num serviço Android de primeiro plano do tipo `connectedDevice`, com uma notificação que permite terminar a sessão. O serviço continua quando a atividade vai para segundo plano. Após finalizar o serviço, reiniciar o telefone ou perder a ligação, inicie ou selecione manualmente uma nova sessão.
+2. Use **Sincronizar agora** com a app visível para confirmar a primeira ligação pedida pelo Android. Ative **Sincronização automática** para a sessão atual. O serviço observa a notificação BLE de fotografia do CyanBridge original e consulta as contagens de fotografias, vídeos e gravações com `02 04`. Uma contagem alterada solicita importação. Uma reconciliação periódica com media pendente cobre alterações com contagem igual. A bateria é consultada pelo SDK BLE.
+3. A importação pede o hotspot dos óculos através de `02 01 04 02`. Usa a identificação anunciada por BLE ou a regra original de derivação da rede. Lê `/files/media.config` ou o índice AQC `vf_list.txt`, prioriza fotografias recentes por nome e encerra o modo de transferência com `02 01 09`. Reutiliza `AqcHotspotProtocol`, `GlassesWifiNotify` e `HeyCyanSyncChecks` a partir das fontes partilhadas no build. BLE transporta controlo e notificações, e o hotspot Wi-Fi local transporta os ficheiros.
+4. `LocalMediaStore` grava numa área privada excluída de backups. A identidade de deduplicação é o dispositivo e o caminho de origem. O ficheiro só aparece na lista local após escrita completa, validação do tamanho anunciado quando disponível e renomeação atómica. Em caso de interrupção, os ficheiros concluídos são preservados e o ficheiro incompleto é repetido do início numa nova tentativa. Se o firmware reutilizar o mesmo caminho para uma captura diferente, a identidade atual não distingue essa substituição. A app nunca elimina o original nos óculos.
+5. O ecrã apresenta ligação, bateria, contagens, lista disponível, progresso do ficheiro atual e lista local. As falhas ficam na interface e no Logcat com códigos de etapa. Os registos da app omitem URLs, credenciais e nomes dos ficheiros. Uma falha automática impõe 30 segundos de espera antes de nova tentativa elegível.
+
+O fluxo dedicado usa hotspot local. A variante Wi-Fi Direct do CyanBridge original e a variante de hotspot específica de 2,4 GHz do firmware C11M10A ainda não foram portadas. Firmware que recusar a operação por exigir ativação devolve um erro. A integração não tenta obter credenciais nem desbloquear o dispositivo usando serviços HeyCyan.
+
+## Limite da comunicação local
+
+O Android exige `INTERNET` para abrir o socket HTTP dos óculos, mesmo que o destino seja local. O único cliente HTTP do módulo usa o objeto `Network` devolvido para o SSID exato dos óculos num pedido Wi-Fi sem capacidade Internet. Usa IP RFC1918 numérico do gateway ou servidor DHCP dessa ligação. Se os óculos anunciarem IP por BLE, este tem de coincidir com um dos endereços autorizados. Cada pedido usa a interface selecionada sem proxy, sem redirecionamentos e sem recorrer à rede por omissão. O cliente aceita apenas os dois caminhos de índice e caminhos de media validados nos diretórios previstos. HTTP sem TLS é necessário para esse firmware. Estes controlos são aplicados no cliente da app.
+
+A variante não inicializa serviços de conta, telemetria, upload ou autenticação HeyCyan. O serviço tem exportação Android desativada e o utilizador pode terminá-lo pela interface ou pela notificação. Quando o Android exige a aprovação do primeiro hotspot, confirme-a com a app visível. Em Android 12, o pedido à plataforma usa a permissão de localização exigida pelo Wi-Fi, sem recolher coordenadas.
+
+## Interface para um servidor MCP futuro
+
+`GlassesMediaSource` isola a origem de media do importador. `LocalMediaStore` só publica no catálogo local após o commit atómico. Um futuro adaptador MCP pode partir desse ponto e exportar apenas itens que o utilizador selecionar, com um identificador opaco estável e autorização por cliente e item. O servidor deve ser separado e optativo, com revogação. A app ainda não abre um servidor, aceita comandos remotos ou faz upload.
+
+Um servidor local pode usar MCP por stdio quando suportado pelo cliente. Uma ligação remota com ChatGPT ou RoboCodexAI requer um destino autorizado, autenticação, TLS e consentimento explícito para os ficheiros. A partilha deve excluir caminhos locais, endereços BLE e localização por omissão.
+
+## Latência da fotografia
+
+A deteção por notificação BLE pode acordar a sessão imediatamente quando esta está ociosa. Sem a notificação, a consulta seguinte começa após até 5 s de espera mais o tempo da consulta anterior ou de outro trabalho da sessão. Após deteção há uma janela de até 3 s para o anúncio do hotspot, a ligação Wi-Fi e eventual aprovação humana, 2 s de espera do servidor dos óculos, a leitura do índice, a transferência e a escrita atómica. O limite do pedido de rede é 28 s. Estes valores descrevem o código, e não medições de hardware.
+
+O teste JVM de captura simulada mede apenas a etapa local com um ficheiro de 2 MiB em memória. A medição real deverá registar, por fotografia e com relógio monotónico, a captura física, a notificação ou deteção BLE, a disponibilidade Wi-Fi, o primeiro byte, o commit local, a autorização de partilha e a primeira leitura pelo cliente ChatGPT. Reporte mediana e p95 para sessões com e sem aprovação de rede prévia. A latência até ao ChatGPT permanece por medir porque o servidor MCP, a exportação e os ensaios com óculos físicos ainda estão pendentes.
+
+## Build e verificações
+
+Em `android/CyanBridge`, com JDK 21 e Android SDK 37.1:
 
 ```bash
-./gradlew --configure-on-demand :heycyan:assembleDebug :heycyan:testDebugUnitTest
+./gradlew --configure-on-demand :heycyan:assembleDebug :heycyan:testDebugUnitTest :shared:portabilityTest
 ```
 
-No Codex Cloud, carregue `/workspace/.cyanbridge-cloud/activate.sh` e use o executável `gradle` disponibilizado pelo ambiente. O APK de debug fica em `heycyan/build/outputs/apk/debug/heycyan-debug.apk`. O prefixo `:heycyan:` seleciona apenas o módulo dedicado. O build completo original continua a requerer o SHA fixado do Myvu.
+No Codex Cloud, carregue `/workspace/.cyanbridge-cloud/activate.sh` e use o executável `gradle` disponibilizado pelo ambiente. O APK de debug fica em `heycyan/build/outputs/apk/debug/heycyan-debug.apk`. O build original continua a requerer o SHA fixado do Myvu.
 
-Num dispositivo Android compatível, instale o APK e teste com Wi-Fi e dados móveis desligados, Bluetooth ligado e os óculos em modo de descoberta. Verifique a recusa e concessão da permissão de dispositivos próximos, a seleção do dispositivo correto, a ligação, a perda de sinal e a reconexão manual. Verifique também ausência de efeitos sobre a instalação da app original.
+A validação em hardware deve cobrir fotografias, vídeos e gravações, primeira autorização Wi-Fi, segundo plano, perda da rede a meio de um ficheiro, reconciliação após reinício e Bluetooth sem dados móveis. Capture o tráfego para confirmar que os pedidos do importador saem apenas pela ligação local dos óculos.
 
-## Sincronização local planeada
-
-A deteção, ligação e autorização BLE pertencem à sessão dos óculos. A futura sincronização usa a sessão autorizada para consultar a contagem ou inventário de media e reagir a notificações de novas capturas. O ponto de partida é o fluxo Android existente em `GlassesMediaSyncCoordinator` e `HeyCyanHotspotSync`. A adaptação deverá separar o transporte HeyCyan dos outros fornecedores e dos serviços remotos da app original.
-
-1. A sincronização automática fica desativada até o utilizador a ativar para os óculos selecionados. Uma ligação restabelecida ou uma notificação de captura solicita uma reconciliação. Execute uma reconciliação de cada vez por dispositivo. Se o Android exigir consentimento para a ligação Wi-Fi, peça-o na interface e retome após a resposta.
-2. Use BLE para entrar no modo de transferência e a interface Wi-Fi local dos óculos para listar e obter fotografias e vídeos. Abra os pedidos através do objeto `Network` correspondente e restrinja o destino ao endereço validado da sessão dos óculos. Recuse redirecionamentos e encerre a sessão em caso de perda da interface, cancelamento ou falha. A permissão de Internet do Android só deverá ser introduzida no módulo quando existir este transporte e um teste que prove a ausência de tráfego externo.
-3. Guarde ficheiros temporários e o índice numa área privada excluída de backups. Identifique itens pelo dispositivo e identificador de origem, confirme tamanho e tipo e use hash para deduplicação. Só torne o item visível após completar e validar a escrita. Um reinício deve poder retomar ou descartar a escrita parcial e reconciliar o índice. A importação não elimina o original nos óculos.
-4. A galeria local pode mostrar itens importados e permitir eliminação ou exportação iniciada pelo utilizador. A exportação e a ligação BLE têm estados independentes. Nenhum destino externo é necessário para obter ou consultar os ficheiros locais.
-
-## Integração MCP planeada
-
-O servidor MCP é um componente separado e optativo. O Android conserva a autoridade sobre os ficheiros, e uma exportação iniciada pelo utilizador entrega ao servidor apenas itens selecionados. O servidor pode apresentar um catálogo autorizado e leitura de itens escolhidos através de identificadores opacos. A API inicial pode oferecer `list_media` com paginação e `get_media` para um identificador autorizado. A autorização é por cliente e item, com revogação. O catálogo não expõe caminhos locais, endereços BLE ou metadados de localização por omissão.
-
-Para clientes locais, use um processo MCP controlado pelo utilizador, por exemplo com transporte stdio. Uma integração remota com ChatGPT ou RoboCodexAI dependerá dos transportes suportados por cada cliente e de autorização explícita para o destino e os ficheiros. A publicação remota exigirá autenticação, TLS e consentimento para a transferência. A app atual não inicia um servidor, não aceita comandos de captura via MCP e não contém um cliente de upload.
-
-## Validação nesta branch
-
-A versão publicada do ambiente Cloud foi confirmada como a versão ativa. Os POMs JitPack de `XXPermissions:20.0`, `LoadingDialog:v1.1.2` e `BaseRecyclerViewAdapterHelper:3.0.4` devolveram HTTP 200. O requisito Myvu da app original permanece pendente no SHA `a3b0d319`. A validação de BLE em hardware e de transferência Wi-Fi depende de óculos compatíveis disponíveis para teste.
-
-O APK de debug foi compilado e voltou a ser compilado com o Gradle em modo `--offline`, com as dependências já em cache. A inspeção do APK confirmou a assinatura de debug, a ausência de permissão de Internet e a ausência de classes Myvu. Passaram os três testes do módulo dedicado, os 931 testes de portabilidade, os dois testes da fixture Artemis e a validação dos contratos Tasker. A ligação e a compatibilidade de firmware não foram verificadas em hardware neste ambiente.
+Nesta revisão, o APK compilou com o Gradle em modo offline após a instalação das dependências. Passaram nove testes da variante, incluindo deteção de anúncios, importação dos três tipos, recuperação, deduplicação, os dois índices, validação de endpoints, recusa de redirects e reassemblagem BLE com CRC. A captura simulada de 2 MiB demorou cerca de 11 ms até ao catálogo local do executor, excluindo BLE, Wi-Fi e ChatGPT.

@@ -27,11 +27,25 @@ kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
+// Build the same wire codecs as the original app without bringing its Android graph into this APK.
+val syncProtocolSources by tasks.registering(Sync::class) {
+    from("../shared/src/commonMain/kotlin") {
+        include("**/AqcHotspotProtocol.kt", "**/GlassesWifiNotify.kt", "**/HeyCyanSyncChecks.kt")
+    }
+    into(layout.buildDirectory.dir("generated/heycyanProtocol"))
+}
+
+kotlin.sourceSets.named("main") {
+    kotlin.srcDir(syncProtocolSources)
+}
+
 dependencies {
     implementation(files("../app/libs/glasses_sdk_20250723_v01.aar"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.material3)
     implementation("androidx.localbroadcastmanager:localbroadcastmanager:1.1.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    implementation(libs.kotlinx.serialization.json)
     testImplementation("junit:junit:4.13.2")
 }

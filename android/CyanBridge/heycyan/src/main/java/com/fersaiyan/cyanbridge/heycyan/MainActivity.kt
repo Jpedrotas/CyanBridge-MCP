@@ -1,12 +1,15 @@
 package com.fersaiyan.cyanbridge.heycyan
 
 import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,64 +17,120 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private lateinit var glasses: HeyCyanConnection
-    private val requestBluetooth = registerForActivityResult(
+    private var message by mutableStateOf("Ligue o Bluetooth para procurar os seus óculos.")
+    private val requestPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        if (glasses.hasPermissions()) glasses.scan() else glasses.permissionDenied()
+        if (hasDevicePermissions()) startSession() else {
+            message = "Autorize o Bluetooth e o Wi-Fi local para usar os óculos."
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        glasses = HeyCyanConnection(this)
         setContent {
+            val service = GlassesService.current
+            val glasses = service?.glasses
+            var savedFiles by remember { mutableStateOf(emptyList<String>()) }
+            LaunchedEffect(service) {
+                if (service == null) savedFiles = withContext(Dispatchers.IO) {
+                    LocalMediaStore(File(noBackupFilesDir, "glasses-media")).files()
+                }
+            }
             MaterialTheme {
                 Scaffold { insets ->
-                    Column(
+                    LazyColumn(
                         Modifier.fillMaxSize().padding(insets).padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text("CyanBridge HeyCyan", style = MaterialTheme.typography.headlineSmall)
-                        Text(glasses.status)
-                        Button(
-                            enabled = !glasses.active && !glasses.scanning,
-                            onClick = {
-                                if (glasses.hasPermissions()) glasses.scan() else requestBluetooth.launch(
-                                    arrayOf(
-                                        Manifest.permission.BLUETOOTH_SCAN,
-                                        Manifest.permission.BLUETOOTH_CONNECT,
-                                    ),
-                                )
-                            },
-                        ) { Text("Procurar óculos HeyCyan") }
-                        if (glasses.active) {
-                            Button(onClick = glasses::disconnect) { Text("Desligar") }
+                        item {
+                            Text("CyanBridge HeyCyan", style = MaterialTheme.typography.headlineSmall)
+                            Text(glasses?.status ?: message)
+                        }
+                        if (glasses == null) {
+                            item {
+                                Button(onClick = ::startOrRequestPermissions) { Text("Procurar óculos HeyCyan") }
+                            }
                         } else {
-                            LazyColumn {
+                            item {
+                                Button(onClick = { stopService(Intent(this@MainActivity, GlassesService::class.java)) }) {
+                                    Text("Terminar sessão")
+                                }
+                            }
+                            if (!glasses.active) {
+                                item {
+                                    Button(enabled = !glasses.scanning, onClick = glasses::scan) { Text("Procurar novamente") }
+                                }
                                 items(glasses.devices, key = { it.address }) { device ->
                                     Button(onClick = { glasses.connect(device) }) { Text(device.name) }
                                 }
                             }
+                            if (glasses.connected) {
+                                val media = glasses.media
+                                item {
+                                    Text(media.battery?.let { "Bateria: $it%" } ?: "Bateria indisponível")
+                                    val counts = media.counts
+                                    if (counts != null) {
+                                        Text("Nos óculos: ${counts.photos} fotos, ${counts.videos} vídeos, ${counts.audio} gravações")
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        Switch(checked = media.automatic, onCheckedChange = { media.automatic = it })
+                                        Text("Sincronização automática")
+                                    }
+                                    Button(onClick = media::request) { Text("Sincronizar agora") }
+                                    Text(media.transfer)
+                                }
+                                if (media.available.isNotEmpty()) item { Text("Disponíveis nos óculos") }
+                                items(media.available) { name -> Text(name) }
+                            }
                         }
+                        val local = glasses?.media?.local ?: savedFiles
+                        if (local.isNotEmpty()) item { Text("Guardados no Android") }
+                        items(local) { name -> Text(name) }
                     }
                 }
             }
         }
     }
 
-    override fun onStop() {
-        glasses.stopScan()
-        if (glasses.active) glasses.disconnect()
-        super.onStop()
+    private fun devicePermissions(): List<String> = listOf(
+        Manifest.permission.BLUETOOTH_SCAN,
+        Manifest.permission.BLUETOOTH_CONNECT,
+        if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+        else Manifest.permission.ACCESS_FINE_LOCATION,
+    )
+
+    private fun hasDevicePermissions(): Boolean =
+        devicePermissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun startOrRequestPermissions() {
+        val permissions = devicePermissions().toMutableList()
+        if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) startSession() else requestPermissions.launch(missing.toTypedArray())
     }
 
-    override fun onDestroy() {
-        glasses.close()
-        super.onDestroy()
+    private fun startSession() {
+        try {
+            startForegroundService(Intent(this, GlassesService::class.java))
+        } catch (_: IllegalStateException) {
+            message = "Abra a aplicação para iniciar a sessão dos óculos."
+        } catch (_: SecurityException) {
+            message = "Autorize o Bluetooth e o Wi-Fi local para usar os óculos."
+        }
     }
 }

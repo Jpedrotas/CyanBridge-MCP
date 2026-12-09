@@ -2,7 +2,8 @@ package com.fersaiyan.cyanbridge.heycyan
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
+import android.app.Application
+import android.content.Context
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
@@ -26,7 +27,7 @@ internal data class NearbyGlasses(val address: String, val name: String)
 
 /** Foreground BLE session. The user selects a device before any connection. */
 @SuppressLint("MissingPermission")
-internal class HeyCyanConnection(private val activity: Activity) {
+internal class HeyCyanConnection(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val found = mutableStateListOf<NearbyGlasses>()
     val devices: List<NearbyGlasses> get() = found
@@ -40,9 +41,11 @@ internal class HeyCyanConnection(private val activity: Activity) {
 
     private var scanner: BluetoothLeScanner? = null
     private var manager: BleOperateManager? = null
-    private var connected = false
+    var connected by mutableStateOf(false)
+        private set
+    val media = MediaSession(context)
     private var selectedAddress: String? = null
-    private val broadcasts = LocalBroadcastManager.getInstance(activity)
+    private val broadcasts = LocalBroadcastManager.getInstance(context)
     private val scanTimeout = Runnable { stopScan() }
     private val connectionTimeout = Runnable {
         disconnect()
@@ -56,12 +59,19 @@ internal class HeyCyanConnection(private val activity: Activity) {
             status = "Óculos desligados."
         }
 
+        override fun onCharacteristicChange(address: String?, uuid: String?, data: ByteArray?) {
+            if (connected && selectedAddress.equals(address, ignoreCase = true) && data != null &&
+                uuid.equals("de5bf729-d711-4e47-af26-65e3012a5dc7", ignoreCase = true)
+            ) media.packet(data)
+        }
+
         override fun onServiceDiscovered() {
             if (!active || connected) return
             try {
                 LargeDataHandler.getInstance().initEnable()
                 manager?.isReady = true
                 connected = true
+                found.firstOrNull { it.address == selectedAddress }?.let(media::start)
                 main.removeCallbacks(connectionTimeout)
                 status = "Ligação Bluetooth estabelecida."
             } catch (_: RuntimeException) {
@@ -92,8 +102,8 @@ internal class HeyCyanConnection(private val activity: Activity) {
     }
 
     fun hasPermissions(): Boolean =
-        activity.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-            activity.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
     fun permissionDenied() {
         status = "Autorize os dispositivos próximos para procurar os óculos."
@@ -106,7 +116,7 @@ internal class HeyCyanConnection(private val activity: Activity) {
             return
         }
         try {
-            val adapter = activity.getSystemService(BluetoothManager::class.java)?.adapter
+            val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
             val availableScanner = adapter?.bluetoothLeScanner
             if (availableScanner == null) {
                 status = "Ligue o Bluetooth para procurar os óculos."
@@ -166,10 +176,11 @@ internal class HeyCyanConnection(private val activity: Activity) {
         stopScan()
         disconnect()
         broadcasts.unregisterReceiver(receiver)
+        media.close()
     }
 
     private fun initializeSdk(): BleOperateManager {
-        val app = activity.application
+        val app = context.applicationContext as Application
         val sdk = BleOperateManager.getInstance(app)
         sdk.setApplication(app)
         sdk.init()
@@ -181,6 +192,7 @@ internal class HeyCyanConnection(private val activity: Activity) {
 
     private fun clearConnection() {
         main.removeCallbacks(connectionTimeout)
+        media.stop()
         active = false
         connected = false
         selectedAddress = null

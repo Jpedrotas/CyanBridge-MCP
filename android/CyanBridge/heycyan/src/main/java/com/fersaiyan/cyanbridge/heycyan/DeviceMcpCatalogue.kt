@@ -29,8 +29,7 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
         val mime = mediaMime(file) ?: return false
         if (automatic && !mime.startsWith("image/")) return false
         val size = file.length()
-        val limit = if (mime.startsWith("image/")) 5L * 1024 * 1024 else 16L * 1024 * 1024
-        if (size !in 1..limit) return false
+        if (size <= 0L) return false
         val modified = file.lastModified()
         val id = fileId(file, modified, size)
         approved[id] = Approved(file, mime, size, System.currentTimeMillis(),
@@ -47,7 +46,7 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
     fun approvedIds(): Set<String> = approved.keys.toSet()
 
     @Synchronized
-    fun list(limit: Int, kind: String?, before: String?): JsonObject {
+    fun list(limit: Int, kind: String?, before: String?, maxBytes: Int = LOCAL_MEDIA_BYTES): JsonObject {
         val sorted = approved.entries.sortedWith(
             compareByDescending<Map.Entry<String, Approved>> { it.value.source }.thenByDescending { it.key },
         )
@@ -60,6 +59,8 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
                         put("id", id)
                         put("mime_type", item.mime)
                         put("size", item.size)
+                        put("inline_available", item.size <= maxBytes)
+                        put("range_available", !item.mime.startsWith("image/"))
                         put("added_ms", item.added)
                         put("source_ms", item.source)
                     })
@@ -69,7 +70,7 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
         }
     }
 
-    fun content(id: String?, maxBytes: Int = Int.MAX_VALUE): JsonObject {
+    fun content(id: String?, maxBytes: Int = LOCAL_MEDIA_BYTES, offset: Long? = null): JsonObject {
         val selection = synchronized(this) {
             if (id == null) approved.entries.filter { it.value.mime.startsWith("image/") }
                 .maxWithOrNull(compareBy<Map.Entry<String, Approved>> { it.value.source }.thenBy { it.key })
@@ -78,14 +79,19 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
         } ?: error(if (snapshot.localCount == 0) "catalogue_empty" else "media_not_authorized")
 
         val (key, item) = selection
-        require(item.size <= maxBytes)
+        val start = offset ?: 0L
+        if (offset == null && item.size > maxBytes) error("media_too_large")
+        require(offset == null || (!item.mime.startsWith("image/") && start in 0 until item.size))
+        val length = (item.size - start).coerceAtMost(if (offset == null) maxBytes.toLong() else minOf(maxBytes, RANGE_MEDIA_BYTES).toLong()).toInt()
         check(store.owns(item.file) && item.file.lastModified() == item.modified && item.file.length() == item.size)
-        val data = item.file.inputStream().use { input ->
-            val bytes = ByteArray(item.size.toInt())
-            java.io.DataInputStream(input).readFully(bytes)
-            check(input.read() == -1)
+        val data = java.io.RandomAccessFile(item.file, "r").use { input ->
+            check(input.length() == item.size)
+            input.seek(start)
+            val bytes = ByteArray(length)
+            input.readFully(bytes)
             Base64.getEncoder().encodeToString(bytes)
         }
+        check(store.owns(item.file) && item.file.lastModified() == item.modified && item.file.length() == item.size)
         synchronized(this) { check(approved[key] == item) }
         return buildJsonObject {
             if (item.mime in INLINE_IMAGES) {
@@ -95,15 +101,24 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
             } else {
                 put("type", "resource")
                 putJsonObject("resource") {
-                    put("uri", "cyanbridge://media/$key")
+                    val range = if (offset == null) "" else "?offset=$start&length=$length"
+                    put("uri", "cyanbridge://media/$key$range")
                     put("mimeType", item.mime)
                     put("blob", data)
+                }
+                if (offset != null) putJsonObject("_meta") {
+                    put("offset", start)
+                    put("length", length)
+                    put("total_size", item.size)
+                    put("next_offset", (start + length).takeIf { it < item.size }?.let(::JsonPrimitive) ?: JsonNull)
                 }
             }
         }
     }
 
     companion object {
+        const val LOCAL_MEDIA_BYTES = 16 * 1024 * 1024
+        const val RANGE_MEDIA_BYTES = 4 * 1024 * 1024
         fun fileId(file: File, source: Long, size: Long): String = MessageDigest.getInstance("SHA-256")
             .digest("${file.path}\u0000$source\u0000$size".toByteArray())
             .joinToString("") { "%02x".format(it) }

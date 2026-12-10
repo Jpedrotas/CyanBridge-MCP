@@ -98,6 +98,60 @@ class RemoteCaptureTest {
         assertEquals(JsonNull, pending["media_id"])
     }
 
+    @Test
+    fun signedFfPhotoIsConfirmedByNotificationAndAssociatedWithNewFile() = runBlocking {
+        var notify: () -> Unit = {}
+        val capture = RemoteCapture(this, { true }, send = { _, onSent ->
+            onSent()
+            notify()
+            CaptureReply(1, -1, 0)
+        }, baseline = { setOf("/files/old.jpg") }, finish = { kind, paths ->
+            assertEquals(MediaKind.PHOTO, kind)
+            assertEquals(setOf("/files/old.jpg"), paths)
+            1 to "new-photo-id"
+        }, elapsed = { 100L }, log = {})
+        notify = { capture.photoReady(100L) }
+        capture.allow(true)
+        capture.invoke("capture_photo", request("photo-ff-001"))
+        val result = awaitResult(capture, "complete")
+        assertEquals(JsonPrimitive("photo_ready_notification"), result["confirmation_source"])
+        assertEquals(JsonPrimitive("new-photo-id"), result["media_id"])
+        assertEquals(JsonPrimitive(-1), result["ble_reply"]?.jsonObject?.get("error"))
+    }
+
+    @Test
+    fun signedFfStartKeepsVideoStoppableAndFinalizedCountTriggersImport() = runBlocking {
+        val sent = mutableListOf<CaptureCommand>()
+        val countsBefore = MediaCounts(4, 1, 1)
+        val capture = RemoteCapture(this, { true }, send = { command, onSent ->
+            sent += command
+            onSent()
+            CaptureReply(1, -1, 0)
+        }, baseline = { setOf("/files/old.mp4") }, finish = { _, _ ->
+            assertEquals(listOf(CaptureCommand.START_VIDEO, CaptureCommand.STOP_VIDEO), sent)
+            1 to "new-video-id"
+        }, readCounts = { countsBefore }, elapsed = { 100L }, log = {})
+        capture.allow(true)
+        capture.invoke("start_video", request("video-ff-001"))
+        val possible = awaitResult(capture, "recording_possible")
+        assertEquals(JsonPrimitive(false), possible["recording_confirmed"])
+        assertTrue(capture.canStop)
+        capture.invoke("stop_video", request("video-ff-stop"))
+        val stopped = awaitResult(capture, "stop_unconfirmed")
+        assertEquals(JsonPrimitive(true), stopped["ble_sent"])
+        assertEquals(JsonPrimitive(false), stopped["command_confirmed"])
+        capture.observeCounts(countsBefore.copy(photos = 5))
+        assertTrue(capture.canStop)
+        capture.observeCounts(countsBefore.copy(videos = 2))
+        val result = awaitResult(capture, "complete")
+        assertEquals(JsonPrimitive("video-ff-001"), result["capture_request_id"])
+        assertEquals(JsonPrimitive("ble_media_count"), result["confirmation_source"])
+        assertEquals(JsonPrimitive("new-video-id"), result["media_id"])
+        assertFalse(capture.canStop)
+    }
+
+    private fun request(id: String) = buildJsonObject { put("confirmed", true); put("request_id", id) }
+
     private suspend fun awaitResult(capture: RemoteCapture, expected: String): JsonObject = withTimeout(5_000) {
         var result = capture.invoke("get_recording_status", buildJsonObject {})
         while (result["status"] != JsonPrimitive(expected)) {

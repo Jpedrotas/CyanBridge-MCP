@@ -4,7 +4,7 @@ import kotlinx.serialization.json.*
 
 internal class DeviceMcpProtocol(
     private val catalogue: DeviceMcpCatalogue,
-    private val maxMediaBytes: Int = Int.MAX_VALUE,
+    private val maxMediaBytes: Int = DeviceMcpCatalogue.LOCAL_MEDIA_BYTES,
     private val photoWidget: String? = null,
     private val capture: ((String, JsonObject) -> JsonObject)? = null,
 ) {
@@ -77,8 +77,13 @@ internal class DeviceMcpProtocol(
             val id = if (name == "get_latest_photo") null else args["media_id"]?.jsonPrimitive?.contentOrNull
             require(id == null || Regex("[0-9a-f]{64}").matches(id))
             if (name == "get_media") requireNotNull(id)
+            val offset = args["offset"]?.let {
+                require(name == "get_media")
+                requireNotNull((it as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.longOrNull)
+                    .also { value -> require(value >= 0) }
+            }
             return runCatching {
-                catalogue.content(id, maxMediaBytes).also {
+                catalogue.content(id, maxMediaBytes, offset).also {
                     if (viewPhoto) check(it["type"] == JsonPrimitive("image"))
                 }
             }.fold(
@@ -88,12 +93,14 @@ internal class DeviceMcpProtocol(
                     val code = when (failure.message) {
                         "catalogue_empty" -> "catalogue_empty"
                         "media_not_authorized" -> "media_not_authorized"
+                        "media_too_large" -> "media_too_large"
                         else -> "media_unavailable"
                     }
                     putJsonObject("_meta") { put("cyanbridge/error", code) }
                     putJsonArray("content") { add(text(when (code) {
                         "catalogue_empty" -> "O catálogo local está vazio."
                         "media_not_authorized" -> "Nenhuma fotografia ou ficheiro correspondente foi autorizado."
+                        "media_too_large" -> "Ficheiro acima do limite desta ligação. Para áudio ou vídeo, clientes com suporte podem pedir blocos com offset."
                         else -> "O ficheiro autorizado está indisponível ou excede o limite de transferência."
                     })) }
                 } },
@@ -120,7 +127,7 @@ internal class DeviceMcpProtocol(
                 require(limit in 1..50)
                 val kind = args["kind"]?.jsonPrimitive?.contentOrNull
                 require(kind == null || kind in setOf("image", "video", "audio"))
-                catalogue.list(limit, kind, args["before"]?.jsonPrimitive?.contentOrNull)
+                catalogue.list(limit, kind, args["before"]?.jsonPrimitive?.contentOrNull, maxMediaBytes)
             }
             else -> throw IllegalArgumentException()
         }
@@ -210,8 +217,9 @@ internal class DeviceMcpProtocol(
                 putJsonObject("before") { put("type", "string") }
             }),
             schema("get_latest_photo", "Return the bytes of the latest authorised photo"),
-            schema("get_media", "Return the authorised item's bytes by opaque ID", buildJsonObject {
+            schema("get_media", "Return authorised bytes by ID. Optional offset requests a bounded audio/video byte range for clients that can reassemble a file.", buildJsonObject {
                 putJsonObject("media_id") { put("type", "string") }
+                putJsonObject("offset") { put("type", "integer"); put("minimum", 0) }
             }, "media_id"),
             schema("get_sync_status", "Get current import state and local catalogue count"),
         )

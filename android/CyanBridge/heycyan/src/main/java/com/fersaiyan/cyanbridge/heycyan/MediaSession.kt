@@ -33,7 +33,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal data class MediaCounts(val photos: Int, val videos: Int, val audio: Int)
+internal data class MediaCounts(val photos: Int, val videos: Int, val audio: Int) {
+    fun oneNewSince(before: MediaCounts, kind: MediaKind): Boolean = this == when (kind) {
+        MediaKind.PHOTO -> before.copy(photos = before.photos + 1)
+        MediaKind.VIDEO -> before.copy(videos = before.videos + 1)
+        MediaKind.AUDIO -> before.copy(audio = before.audio + 1)
+    }
+}
 
 internal class MediaSession(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -49,6 +55,7 @@ internal class MediaSession(private val context: Context) {
 
     private var selected: NearbyGlasses? = null
     private var activeImport: Job? = null
+    private val bleControl = Mutex()
     private var transferExitAt: Long? = null
     private data class IndexSnapshot(val items: List<RemoteMedia>, val observedAt: Long)
     private var indexSnapshot: IndexSnapshot? = null
@@ -64,20 +71,22 @@ internal class MediaSession(private val context: Context) {
                 sendCapture(command, onSent)
             } else sendCapture(command, onSent)
         },
-        baseline = {
+        readCounts = {
             activeImport?.cancel()
-            val snapshot = indexSnapshot
-            if (snapshot == null || SystemClock.elapsedRealtime() - snapshot.observedAt > 120_000L) null
-            else transferLock.withLock {
+            transferLock.withLock {
                 waitAfterTransfer()
-                val observed = readCounts(LargeDataHandler.getInstance())
-                val indexed = MediaCounts(
-                    snapshot.items.count { it.kind == MediaKind.PHOTO },
-                    snapshot.items.count { it.kind == MediaKind.VIDEO },
-                    snapshot.items.count { it.kind == MediaKind.AUDIO },
-                )
-                if (observed == indexed) snapshot.items.mapTo(mutableSetOf(), RemoteMedia::path) else null
+                readCounts(LargeDataHandler.getInstance())
             }
+        },
+        baseline = { observed ->
+            indexSnapshot?.takeIf { SystemClock.elapsedRealtime() - it.observedAt <= 120_000L }?.items
+                ?.takeIf { items ->
+                    observed == MediaCounts(
+                        items.count { it.kind == MediaKind.PHOTO },
+                        items.count { it.kind == MediaKind.VIDEO },
+                        items.count { it.kind == MediaKind.AUDIO },
+                    )
+                }?.mapTo(mutableSetOf(), RemoteMedia::path)
         },
         finish = { kind, before ->
             val device = checkNotNull(selected)
@@ -91,11 +100,11 @@ internal class MediaSession(private val context: Context) {
                             val paths = items.mapTo(mutableSetOf(), RemoteMedia::path)
                             matches = if (before == null || !paths.containsAll(before)) emptyList()
                             else items.filter { it.kind == kind && it.path !in before }
-                        }, onImported = { file ->
-                            if (matches.singleOrNull()?.let { store.target(device.address, it) } == file) {
-                                id = DeviceMcpCatalogue.fileId(file, file.lastModified(), file.length())
-                            }
                         })
+                        val file = matches.singleOrNull()?.let { store.target(device.address, it) }
+                        if (file != null && store.owns(file) && file.length() > 0) {
+                            id = DeviceMcpCatalogue.fileId(file, file.lastModified(), file.length())
+                        }
                     }
                 }
             }
@@ -189,6 +198,7 @@ internal class MediaSession(private val context: Context) {
                         val observed = SystemClock.elapsedRealtime()
                         Log.i("CyanBridgeMedia", "capture_ble_hint_elapsed_ms=$observed")
                         photoHint.trySend(observed)
+                        scope.launch { if (sessionJob?.isActive == true) capture.photoReady(observed) }
                     }
                 }
             }
@@ -215,8 +225,12 @@ internal class MediaSession(private val context: Context) {
                         sdk.syncBattery()
                         nextBattery = now + 30_000
                     }
-                    val current = if (capture.busy) counts
-                        else transferLock.withLock { if (capture.busy) counts else readCounts(sdk) }
+                    val current = if (!capture.busy || capture.observingRecording) transferLock.withLock {
+                        if (!capture.busy || capture.observingRecording) readCounts(sdk) else counts
+                    } else counts
+                    if (capture.observingRecording) capture.observeCounts(current)
+                    val retrying = (manual || automatic) && capture.retryPending(manual)
+                    if (retrying) manual = false
                     counts = current
                     val hasMedia = current != null && (current.photos > 0 || current.videos > 0 || current.audio > 0)
                     val shouldImport = automatic && now >= nextAttempt &&
@@ -252,7 +266,7 @@ internal class MediaSession(private val context: Context) {
                             val failure = error as? SyncFailure
                             val stage = failure?.stage ?: "Armazenamento local"
                             val detail = failure?.detail ?: localFailureDetail(error)
-                            val seconds = (30 shl consecutiveFailures.coerceAtMost(3)).coerceAtMost(180)
+                            val seconds = (8 shl consecutiveFailures.coerceAtMost(4)).coerceAtMost(120)
                             consecutiveFailures++
                             transfer = "Sincronização interrompida · $stage · $detail."
                             Log.w("HeyCyanMedia", "$stage · $detail")
@@ -265,7 +279,7 @@ internal class MediaSession(private val context: Context) {
                     }
                     manual = false
                     captureAt = null
-                    withTimeoutOrNull(5_000) {
+                    withTimeoutOrNull(2_000) {
                         select<Unit> {
                             requested.onReceive { manual = true }
                             photoHint.onReceive { captureAt = it }
@@ -306,22 +320,22 @@ internal class MediaSession(private val context: Context) {
         transferExitAt?.let { delay((1_500L - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0L)) }
     }
 
-    private suspend fun sendCapture(command: CaptureCommand, onSent: () -> Unit): CaptureReply? {
+    private suspend fun sendCapture(command: CaptureCommand, onSent: () -> Unit): CaptureReply? = bleControl.withLock {
         check(selected != null)
         val result = CompletableDeferred<CaptureReply>()
         LargeDataHandler.getInstance().glassesControl(byteArrayOf(0x02, 0x01, command.opcode)) { _, reply ->
             if (reply != null) result.complete(CaptureReply(reply.dataType, reply.errorCode, reply.workTypeIng))
         }
         onSent()
-        return withTimeoutOrNull(4_000) { result.await() }
+        withTimeoutOrNull(4_000) { result.await() }
     }
 
-    private suspend fun readCounts(sdk: LargeDataHandler): MediaCounts? {
+    private suspend fun readCounts(sdk: LargeDataHandler): MediaCounts? = bleControl.withLock {
         val result = CompletableDeferred<MediaCounts?>()
         sdk.glassesControl(byteArrayOf(0x02, 0x04)) { _, reply ->
             result.complete(if (reply.dataType == 4) MediaCounts(reply.imageCount, reply.videoCount, reply.recordCount) else null)
         }
-        return withTimeoutOrNull(1_500) { result.await() }
+        withTimeoutOrNull(1_500) { result.await() }
     }
 
     private suspend fun import(
@@ -329,7 +343,6 @@ internal class MediaSession(private val context: Context) {
         sdk: LargeDataHandler,
         include: (RemoteMedia) -> Boolean = { true },
         onIndex: (List<RemoteMedia>) -> Unit = {},
-        onImported: (File) -> Unit = {},
     ): Int {
         waitAfterTransfer()
         var modeSent = false
@@ -401,7 +414,6 @@ internal class MediaSession(private val context: Context) {
                     }, onCommitted = { file ->
                         withContext(Dispatchers.Main.immediate) {
                             onCommitted(file)
-                            onImported(file)
                             if (capture.busy) local = local + file
                         }
                     }, include = include) { name, copied, total ->

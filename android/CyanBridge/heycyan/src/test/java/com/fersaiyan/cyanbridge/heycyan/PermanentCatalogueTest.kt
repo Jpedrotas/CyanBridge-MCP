@@ -105,6 +105,30 @@ class PermanentCatalogueTest {
         assertEquals(normal.getValue("content"), view.getValue("content"))
     }
 
+    @Test
+    fun videoRequiresExplicitApprovalAndCanBeReadInBoundedRanges() {
+        val root = temp.newFolder()
+        val video = file(root, "video", "clip.mp4", "fixture-data", 20_000)
+        val catalogue = DeviceMcpCatalogue(LocalMediaStore(root))
+        catalogue.setMode(DeviceMcpMode.PERMANENT)
+        assertFalse(catalogue.approve(video, automatic = true))
+        assertTrue(catalogue.list(5, "video", null).getValue("items").jsonArray.isEmpty())
+        assertTrue(catalogue.approve(video))
+        val item = catalogue.list(5, "video", null, 4).getValue("items").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive(false), item["inline_available"])
+        assertEquals(JsonPrimitive(true), item["range_available"])
+        val id = item.getValue("id").jsonPrimitive.content
+        assertEquals("media_too_large", assertThrows(IllegalStateException::class.java) {
+            catalogue.content(id, 4)
+        }.message)
+        val chunk = catalogue.content(id, 4, offset = 4)
+        assertEquals(JsonPrimitive(8L), chunk.getValue("_meta").jsonObject["next_offset"])
+        val blob = chunk.getValue("resource").jsonObject.getValue("blob").jsonPrimitive.content
+        assertEquals("ure-", Base64.getDecoder().decode(blob).decodeToString())
+        catalogue.setMode(DeviceMcpMode.PRIVATE)
+        assertThrows(IllegalStateException::class.java) { catalogue.content(id, 4, offset = 0) }
+    }
+
     private fun file(root: File, entry: String, name: String, data: String, modified: Long): File {
         val directory = File(root, "device/$entry").apply { mkdirs() }
         return File(directory, name).apply {

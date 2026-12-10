@@ -118,7 +118,7 @@ internal fun PixelMcpPanel(session: DeviceMcpSession?, files: List<File>, onStar
     if (file != null && session.mode != DeviceMcpMode.PRIVATE) AlertDialog(
         onDismissRequest = { selected = null },
         title = { Text(file.name) },
-        text = { Text("Disponibiliza o ficheiro ao cliente MCP local ou abre a foto no ChatGPT. O envio no ChatGPT fica sob o teu controlo.") },
+        text = { Text("Autoriza este ficheiro para clientes MCP desta sessão, incluindo o túnel se estiver ligado. Os clientes só recebem os bytes quando os pedem.") },
         confirmButton = { TextButton(onClick = { session.approve(file); selected = null }) { Text("Disponibilizar no MCP") } },
         dismissButton = {
             if (DeviceMcpCatalogue.mediaMime(file) in setOf("image/jpeg", "image/png")) {

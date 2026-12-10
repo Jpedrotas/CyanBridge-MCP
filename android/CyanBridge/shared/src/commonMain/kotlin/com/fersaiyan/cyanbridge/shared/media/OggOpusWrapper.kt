@@ -82,4 +82,6 @@ object OggOpusWrapper {
         packetDurationMs: Int,
         serial: Int = Random.nextInt(),
     ): ByteArray = OggOpusMuxer.buildOggOpusFromPackets(packets, packetDurationMs, serial)
+
+    fun oggCrc(data: ByteArray): Int = OggOpusMuxer.oggCrc(data)
 }

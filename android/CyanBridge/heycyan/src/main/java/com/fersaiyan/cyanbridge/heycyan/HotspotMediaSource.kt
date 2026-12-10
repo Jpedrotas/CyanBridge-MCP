@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.LinkProperties
 import android.os.SystemClock
+import android.util.Log
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
@@ -43,6 +44,11 @@ internal class GlassesHotspot(context: Context) {
         val available = CompletableDeferred<Network>()
         val link = object : ConnectivityManager.NetworkCallback() {
             @Volatile var network: Network? = null
+            @Volatile var blocked = false
+
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                if (this.network == network) this.blocked = blocked
+            }
 
             override fun onAvailable(network: Network) {
                 this.network = network
@@ -68,10 +74,13 @@ internal class GlassesHotspot(context: Context) {
         try {
             val network = withTimeoutOrNull(30_000) { available.await() }
                 ?: throw SyncFailure("Associação Wi-Fi", "tempo esgotado (30 s)")
+            val associatedAt = SystemClock.elapsedRealtime()
+            Log.i("CyanBridgeMedia", "wifi_association_ms=${associatedAt - started}")
             val frequency = (connectivity.getNetworkCapabilities(network)?.transportInfo as? WifiInfo)
                 ?.frequency?.takeIf { it > 0 }?.let { " · ${it} MHz" }.orEmpty()
             fun checkLink() {
                 if (link.network != network) throw SyncFailure("Ligação Wi-Fi", "rede perdida (onLost)")
+                if (link.blocked) throw SyncFailure("Ligação Wi-Fi", "Android bloqueou o acesso à rede local (onBlockedStatusChanged)")
             }
             var last: HotspotRoute? = null
             val route = withTimeoutOrNull(6_000) {
@@ -86,7 +95,9 @@ internal class GlassesHotspot(context: Context) {
                 null
             } ?: throw SyncFailure("Endereçamento IPv4", last?.describe() ?: "sem LinkProperties")
             val peer = checkNotNull(route.peer)
-            val joined = SystemClock.elapsedRealtime() - started
+            val readyAt = SystemClock.elapsedRealtime()
+            val joined = associatedAt - started
+            Log.i("CyanBridgeMedia", "wifi_addressing_ms=${readyAt - associatedAt}")
             onDetail("Wi-Fi associado em ${joined} ms$frequency · ${route.describe()}")
             delay(2_000)
             val source = HotspotMediaSource(peer, preferAqc) { path ->
@@ -95,6 +106,7 @@ internal class GlassesHotspot(context: Context) {
             }
             val httpStarted = SystemClock.elapsedRealtime()
             source.awaitIndex()
+            Log.i("CyanBridgeMedia", "http_index_ms=${SystemClock.elapsedRealtime() - httpStarted}")
             onDetail("Wi-Fi associado em ${joined} ms$frequency · ${route.describe()} · índice ${source.indexPath} em ${SystemClock.elapsedRealtime() - httpStarted + 2_000} ms após endereçamento")
             return block(source)
         } finally {

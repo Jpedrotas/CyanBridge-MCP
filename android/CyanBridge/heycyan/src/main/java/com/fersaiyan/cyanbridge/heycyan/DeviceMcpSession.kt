@@ -134,6 +134,14 @@ internal class DeviceMcpSession(private val context: Context, private val captur
             else "$count ficheiros autorizados nesta sessão."
     }
 
+    fun authorizeVoiceRecording(id: String) {
+        if (!sharing()) return
+        val file = catalogue.findPreviouslyApproved(setOf(id)).singleOrNull() ?: return
+        if (DeviceMcpCatalogue.mediaMime(file)?.substringBefore('/') in setOf("video", "audio")) {
+            approveInternal(file, automatic = false)
+        }
+    }
+
     fun committed(file: File) { approveInternal(file, automatic = true) }
 
     fun approve(file: File) {

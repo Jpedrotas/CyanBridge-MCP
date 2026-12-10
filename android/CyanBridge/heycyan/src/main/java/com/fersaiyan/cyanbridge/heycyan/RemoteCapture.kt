@@ -41,7 +41,8 @@ internal class RemoteCapture(
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
     private val log: (String) -> Unit = { Log.i("CyanBridgeMedia", it) },
 ) {
-    private data class Take(val id: String, val kind: MediaKind, val before: Set<String>?, val counts: MediaCounts?, val sentAt: Long)
+    private data class Take(val id: String, val kind: MediaKind, val before: Set<String>?, val counts: MediaCounts?,
+                            val sentAt: Long, val sharingGrant: Long? = null)
     private var pending: Take? = null
     private var retryAt = 0L
     private var pendingUntil = 0L
@@ -63,6 +64,19 @@ internal class RemoteCapture(
     private var reply: CaptureReply? = null
     private val requests = mutableMapOf<String, CaptureCommand>()
 
+    var autoShareRecordings by mutableStateOf(false)
+        private set
+    var onAuthorizedRecording: (String) -> Unit = {}
+
+    private var grantVersion = 0L
+
+    fun allowRecordingSharing(value: Boolean) {
+        val allowed = value && enabled
+        if (allowed == autoShareRecordings) return
+        grantVersion++
+        autoShareRecordings = allowed
+    }
+
     var enabled by mutableStateOf(false)
         private set
     var description by mutableStateOf("Controlo remoto desativado.")
@@ -74,7 +88,10 @@ internal class RemoteCapture(
 
     fun allow(value: Boolean) {
         enabled = value
-        if (!value) stopLocally()
+        if (!value) {
+            allowRecordingSharing(false)
+            stopLocally()
+        }
         if (!busy) description = if (value) "Controlo remoto autorizado nesta sessão." else "Controlo remoto desativado."
     }
 
@@ -90,11 +107,13 @@ internal class RemoteCapture(
         }
     }
 
-    fun photoReady(observedAt: Long) {
-        val sent = photoSentAt ?: return
-        if (observedAt < sent || observedAt - sent > 8_000L) return
+    fun photoReady(observedAt: Long): Boolean {
+        val sent = photoSentAt ?: return false
+        if (observedAt < sent || observedAt - sent > 8_000L) return false
+        photoSentAt = null
         confirm("photo_ready_notification")
         if (outcome == "file_pending") description = "Fotografia confirmada. Ficheiro pendente de identificação."
+        return true
     }
 
     fun observeCounts(after: MediaCounts?) {
@@ -129,6 +148,7 @@ internal class RemoteCapture(
         importError = null
         reply = null
         enabled = false
+        allowRecordingSharing(false)
         job?.cancel()
         clearTake()
         if (wasRecording) update("connection_lost", "Ligação BLE perdida. Verifica a gravação e usa o botão físico para parar.")
@@ -194,6 +214,7 @@ internal class RemoteCapture(
         commandConfirmed = false
         importError = null
         update("accepted", "Pedido aceite. A preparar o envio por BLE…")
+        val grant = grantVersion.takeIf { autoShareRecordings }
         job = scope.launch {
             try {
                 // Optional evidence only. A missing or unreadable snapshot cannot veto BLE.
@@ -209,7 +230,7 @@ internal class RemoteCapture(
                     update("cancelled", "Captura cancelada antes do comando BLE.")
                     return@launch
                 }
-                val current = Take(id, command.kind, before, preCounts, elapsed())
+                val current = Take(id, command.kind, before, preCounts, elapsed(), grant)
                 if (command.kind != MediaKind.PHOTO) {
                     take = current
                     canStop = true
@@ -314,7 +335,12 @@ internal class RemoteCapture(
         }
         mediaId = id.takeIf { current.before != null && matches == 1 }
         retryAt = elapsed() + 5_000L
-        if (mediaId != null) confirm("new_file")
+        mediaId?.let { id ->
+            confirm("new_file")
+            if (current.kind != MediaKind.PHOTO && current.sharingGrant == grantVersion && autoShareRecordings && enabled) {
+                onAuthorizedRecording(id)
+            }
+        }
         if (current.before == null || matches > 1 || mediaId != null) pending = null
         log("command_to_catalogue_ms=${elapsed() - current.sentAt} " +
             "finalization_to_catalogue_ms=${elapsed() - ended} candidates=$matches")

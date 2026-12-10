@@ -82,8 +82,18 @@ internal class DeviceMcpProtocol(
                 requireNotNull((it as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.longOrNull)
                     .also { value -> require(value >= 0) }
             }
+            val variant = args["representation"]?.let {
+                require(name == "get_media" && offset == null)
+                requireNotNull((it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content)
+                    .also { value -> require(value == "ogg") }
+            }
+            val frameMs = args["frame_ms"]?.let {
+                require(name == "get_media" && offset == null && variant == null)
+                requireNotNull((it as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.longOrNull)
+                    .also { value -> require(value in 0..86_400_000L) }
+            }
             return runCatching {
-                catalogue.content(id, maxMediaBytes, offset).also {
+                catalogue.content(id, maxMediaBytes, offset, ogg = variant == "ogg", frameMs = frameMs).also {
                     if (viewPhoto) check(it["type"] == JsonPrimitive("image"))
                 }
             }.fold(
@@ -94,12 +104,14 @@ internal class DeviceMcpProtocol(
                         "catalogue_empty" -> "catalogue_empty"
                         "media_not_authorized" -> "media_not_authorized"
                         "media_too_large" -> "media_too_large"
+                        "media_format_unavailable" -> "media_format_unavailable"
                         else -> "media_unavailable"
                     }
                     putJsonObject("_meta") { put("cyanbridge/error", code) }
                     putJsonArray("content") { add(text(when (code) {
                         "catalogue_empty" -> "O catálogo local está vazio."
                         "media_not_authorized" -> "Nenhuma fotografia ou ficheiro correspondente foi autorizado."
+                        "media_format_unavailable" -> "Não existe uma versão Ogg para esta gravação."
                         "media_too_large" -> "Ficheiro acima do limite desta ligação. Para áudio ou vídeo, clientes com suporte podem pedir blocos com offset."
                         else -> "O ficheiro autorizado está indisponível ou excede o limite de transferência."
                     })) }
@@ -217,9 +229,11 @@ internal class DeviceMcpProtocol(
                 putJsonObject("before") { put("type", "string") }
             }),
             schema("get_latest_photo", "Return the bytes of the latest authorised photo"),
-            schema("get_media", "Return authorised bytes by ID. Optional offset requests a bounded audio/video byte range for clients that can reassemble a file.", buildJsonObject {
+            schema("get_media", "Return authorised bytes by ID. Use offset for a byte range, representation=ogg for normalized audio, or frame_ms for a video keyframe as a JPEG.", buildJsonObject {
                 putJsonObject("media_id") { put("type", "string") }
                 putJsonObject("offset") { put("type", "integer"); put("minimum", 0) }
+                putJsonObject("representation") { put("type", "string"); putJsonArray("enum") { add(JsonPrimitive("ogg")) } }
+                putJsonObject("frame_ms") { put("type", "integer"); put("minimum", 0); put("maximum", 86_400_000) }
             }, "media_id"),
             schema("get_sync_status", "Get current import state and local catalogue count"),
         )

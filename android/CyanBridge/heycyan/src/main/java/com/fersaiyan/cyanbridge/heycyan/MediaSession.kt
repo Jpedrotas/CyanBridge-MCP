@@ -59,6 +59,8 @@ internal class MediaSession(private val context: Context) {
     private var transferExitAt: Long? = null
     private data class IndexSnapshot(val items: List<RemoteMedia>, val observedAt: Long)
     private var indexSnapshot: IndexSnapshot? = null
+    private var coveredCounts: MediaCounts? = null
+    private var coveredAt = 0L
 
     suspend fun stopRecordingBeforeDisconnect() {
         capture.allow(false)
@@ -91,24 +93,19 @@ internal class MediaSession(private val context: Context) {
         finish = { kind, before ->
             val device = checkNotNull(selected)
             var matches = emptyList<RemoteMedia>()
-            var id: String? = null
-            repeat(2) { attempt ->
-                if (attempt == 0 || (before != null && matches.isEmpty())) {
-                    if (attempt > 0) kotlinx.coroutines.delay(1_500)
-                    transferLock.withLock {
-                        import(device, LargeDataHandler.getInstance(), include = { before == null || (it.kind == kind && it.path !in before) }, onIndex = { items ->
-                            val paths = items.mapTo(mutableSetOf(), RemoteMedia::path)
-                            matches = if (before == null || !paths.containsAll(before)) emptyList()
-                            else items.filter { it.kind == kind && it.path !in before }
-                        })
-                        val file = matches.singleOrNull()?.let { store.target(device.address, it) }
-                        if (file != null && store.owns(file) && file.length() > 0) {
-                            id = DeviceMcpCatalogue.fileId(file, file.lastModified(), file.length())
-                        }
-                    }
-                }
+            transferLock.withLock {
+                import(device, LargeDataHandler.getInstance(),
+                    include = { before == null || (it.kind == kind && it.path !in before) },
+                    onIndex = { items ->
+                        val paths = items.mapTo(mutableSetOf(), RemoteMedia::path)
+                        matches = if (before == null || !paths.containsAll(before)) emptyList()
+                        else items.filter { it.kind == kind && it.path !in before }
+                    })
+                val file = matches.singleOrNull()?.let { store.target(device.address, it) }
+                val id = file?.takeIf { store.owns(it) && it.length() > 0 }
+                    ?.let { DeviceMcpCatalogue.fileId(it, it.lastModified(), it.length()) }
+                matches.size to id
             }
-            matches.size to id
         },
     )
 
@@ -129,6 +126,8 @@ internal class MediaSession(private val context: Context) {
     var local by mutableStateOf<List<File>>(emptyList())
         private set
     var syncing by mutableStateOf(false)
+        private set
+    var transferProgress by mutableStateOf<Float?>(null)
         private set
     var transfer by mutableStateOf("Sincronização automática desativada.")
         private set
@@ -197,8 +196,11 @@ internal class MediaSession(private val context: Context) {
                     if (response.loadData.getOrNull(6) == 2.toByte()) {
                         val observed = SystemClock.elapsedRealtime()
                         Log.i("CyanBridgeMedia", "capture_ble_hint_elapsed_ms=$observed")
-                        photoHint.trySend(observed)
-                        scope.launch { if (sessionJob?.isActive == true) capture.photoReady(observed) }
+                        scope.launch {
+                            if (sessionJob?.isActive == true && !capture.photoReady(observed)) {
+                                photoHint.trySend(observed)
+                            }
+                        }
                     }
                 }
             }
@@ -209,8 +211,6 @@ internal class MediaSession(private val context: Context) {
                 }.getOrNull()
                 scope.launch { if (sessionJob?.isActive == true) battery = level?.takeIf { it in 0..100 } }
             }
-            var lastImported: MediaCounts? = null
-            var lastSuccessful = 0L
             var nextAttempt = 0L
             var consecutiveFailures = 0
             var nextBattery = 0L
@@ -234,9 +234,8 @@ internal class MediaSession(private val context: Context) {
                     counts = current
                     val hasMedia = current != null && (current.photos > 0 || current.videos > 0 || current.audio > 0)
                     val shouldImport = automatic && now >= nextAttempt &&
-                        (captureAt != null || (hasMedia && (current != lastImported || now - lastSuccessful >= 120_000L)))
+                        (captureAt != null || (hasMedia && (current != coveredCounts || now - coveredAt >= 300_000L)))
                     if (!capture.busy && (manual || shouldImport)) {
-                        syncing = true
                         val started = SystemClock.elapsedRealtime()
                         try {
                             val count = supervisorScope {
@@ -254,9 +253,6 @@ internal class MediaSession(private val context: Context) {
                             val completed = SystemClock.elapsedRealtime()
                             Log.i("CyanBridgeMedia", "import_elapsed_ms=${completed - started} new_items=$count" +
                                 (captureAt?.let { " ble_hint_to_import_end_ms=${completed - it}" } ?: ""))
-                            transfer = "$count ficheiros novos guardados."
-                            lastImported = current
-                            lastSuccessful = SystemClock.elapsedRealtime()
                             nextAttempt = 0L
                             consecutiveFailures = 0
                         } catch (error: CancellationException) {
@@ -272,9 +268,6 @@ internal class MediaSession(private val context: Context) {
                             Log.w("HeyCyanMedia", "$stage · $detail")
                             nextAttempt = SystemClock.elapsedRealtime() + seconds * 1_000L
                             if (automatic) transfer += " Nova tentativa automática em $seconds s."
-                        } finally {
-                            syncing = false
-                            if (isActive) local = withContext(Dispatchers.IO) { store.entries() }
                         }
                     }
                     manual = false
@@ -296,6 +289,8 @@ internal class MediaSession(private val context: Context) {
     fun stop() {
         selected = null
         indexSnapshot = null
+        coveredCounts = null
+        coveredAt = 0L
         capture.disconnected()
         job?.let {
             it.cancel()
@@ -338,7 +333,41 @@ internal class MediaSession(private val context: Context) {
         withTimeoutOrNull(1_500) { result.await() }
     }
 
+    fun refreshLocal() {
+        scope.launch {
+            transferLock.withLock { local = withContext(Dispatchers.IO) { store.entries() } }
+        }
+    }
+
     private suspend fun import(
+        device: NearbyGlasses,
+        sdk: LargeDataHandler,
+        include: (RemoteMedia) -> Boolean = { true },
+        onIndex: (List<RemoteMedia>) -> Unit = {},
+    ): Int {
+        syncing = true
+        transferProgress = null
+        return try {
+            val count = importFromGlasses(device, sdk, include, onIndex)
+            transfer = when (count) {
+                0 -> "Catálogo atualizado. Nenhum ficheiro por importar."
+                1 -> "1 ficheiro novo guardado."
+                else -> "$count ficheiros novos guardados."
+            }
+            count
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val failure = error as? SyncFailure
+            transfer = "Sincronização interrompida · ${failure?.stage ?: localFailureDetail(error)}."
+            throw error
+        } finally {
+            transferProgress = null
+            syncing = false
+        }
+    }
+
+    private suspend fun importFromGlasses(
         device: NearbyGlasses,
         sdk: LargeDataHandler,
         include: (RemoteMedia) -> Boolean = { true },
@@ -375,6 +404,7 @@ internal class MediaSession(private val context: Context) {
         framing.reset()
         sdk.addOutDeviceListener(7108, listener)
         try {
+            val hotspotStarted = SystemClock.elapsedRealtime()
             transfer = "A ativar o Wi-Fi local dos óculos…"
             modeSent = true
             syncStep("Comando BLE de hotspot") {
@@ -389,6 +419,7 @@ internal class MediaSession(private val context: Context) {
                 modeSent = false
                 throw error
             }
+            Log.i("CyanBridgeMedia", "hotspot_announcement_ms=${SystemClock.elapsedRealtime() - hotspotStarted} ble_announcement=${announced != null}")
             val credentials = announced ?: AqcHotspotProtocol.HotspotCredentials(
                 AqcHotspotProtocol.hotspotSsid(device.name, device.address), AqcHotspotProtocol.HOTSPOT_PASSWORD,
             )
@@ -405,27 +436,44 @@ internal class MediaSession(private val context: Context) {
                 transfer = "A consultar os ficheiros dos óculos…"
                 withContext(Dispatchers.IO) {
                     var lastProgress = 0L
-                    store.reconcile(device.address, source, onListed = { items ->
+                    var fileStarted = 0L
+                    var indexed = emptyList<RemoteMedia>()
+                    val imported = store.reconcile(device.address, source, onListed = { items ->
+                        indexed = items
                         withContext(Dispatchers.Main.immediate) {
                             indexSnapshot = IndexSnapshot(items, SystemClock.elapsedRealtime())
                             onIndex(items)
                             available = items.map(RemoteMedia::name)
                         }
                     }, onCommitted = { file ->
+                        val processingStarted = SystemClock.elapsedRealtime()
+                        Log.i("CyanBridgeMedia", "file_transfer_and_commit_ms=${processingStarted - fileStarted} bytes=${file.length()}")
+                        val normalized = runCatching { RecordingAudio.derivative(file) }.getOrNull()
+                        Log.i("CyanBridgeMedia", "file_processing_ms=${SystemClock.elapsedRealtime() - processingStarted} ogg=${normalized != null}")
                         withContext(Dispatchers.Main.immediate) {
+                            transferProgress = null
+                            transfer = "Ficheiro guardado."
+                            local = listOf(file) + local.filterNot { it == file }
                             onCommitted(file)
-                            if (capture.busy) local = local + file
                         }
                     }, include = include) { name, copied, total ->
                         val now = SystemClock.elapsedRealtime()
-                        if (copied == 0L || now - lastProgress >= 250) {
+                        if (copied == 0L) fileStarted = now
+                        if (copied == 0L || copied == total || now - lastProgress >= 250) {
                             lastProgress = now
                             withContext(Dispatchers.Main.immediate) {
-                                transfer = if (total > 0) "$name · ${100 * copied / total}%"
-                                else "$name · ${copied / 1024} KiB"
+                                transferProgress = if (total > 0) (copied.toDouble() / total).toFloat().coerceIn(0f, 1f) else null
+                                transfer = if (total > 0) "A importar $name" else "$name · ${copied / 1024} KiB"
                             }
                         }
                     }
+                    val complete = indexed.all { store.target(device.address, it).isFile }
+                    if (complete) withContext(Dispatchers.Main.immediate) {
+                        coveredCounts = MediaCounts(indexed.count { it.kind == MediaKind.PHOTO },
+                            indexed.count { it.kind == MediaKind.VIDEO }, indexed.count { it.kind == MediaKind.AUDIO })
+                        coveredAt = SystemClock.elapsedRealtime()
+                    }
+                    imported
                 }
             }
         } finally {

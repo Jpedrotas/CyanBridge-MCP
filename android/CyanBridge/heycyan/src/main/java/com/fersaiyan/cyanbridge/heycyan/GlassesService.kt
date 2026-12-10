@@ -32,6 +32,7 @@ class GlassesService : Service() {
         mcp = DeviceMcpSession(applicationContext, glasses.media.capture)
         glasses.keepReconnecting = { mcp.mode == DeviceMcpMode.PERMANENT }
         glasses.media.onCommitted = mcp::committed
+        glasses.media.capture.onAuthorizedRecording = mcp::authorizeVoiceRecording
         scope.launch {
             snapshotFlow {
                 PhoneSnapshot(glasses.connected, glasses.media.battery, glasses.media.automatic,

@@ -43,6 +43,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        GlassesService.current?.glasses?.media?.refreshLocal()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (GlassesService.current == null && PermanentSharing(this).enabled) startSession("restore")
@@ -120,10 +125,15 @@ class MainActivity : ComponentActivity() {
                                             glasses.disconnect()
                                         }
                                     }) { Text("Desligar BLE") }
-                                    if (service != null && service.mcp.mode != DeviceMcpMode.PRIVATE) {
+                                    if (service.mcp.mode != DeviceMcpMode.PRIVATE) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                             Switch(checked = media.capture.enabled, onCheckedChange = media.capture::allow)
-                                            Text("Autorizar captura por voz nesta sessão")
+                                            Text("Captura por voz")
+                                        }
+                                        if (media.capture.enabled) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            Switch(checked = media.capture.autoShareRecordings,
+                                                onCheckedChange = media.capture::allowRecordingSharing)
+                                            Text("Autorizar áudio e vídeo desta sessão criados por voz")
                                         }
                                     }
                                     if (media.clockStatus.isNotEmpty()) Text(media.clockStatus)
@@ -140,7 +150,18 @@ class MainActivity : ComponentActivity() {
                                         Button(onClick = media.capture::stopLocally) { Text("Parar gravação") }
                                     }
                                     Text(media.transfer)
-                                    if (media.syncDiagnostic.isNotEmpty()) Text(media.syncDiagnostic)
+                                    if (media.syncing) {
+                                        val progress = media.transferProgress
+                                        if (progress == null) androidx.compose.material3.LinearProgressIndicator()
+                                        else androidx.compose.material3.LinearProgressIndicator(progress = { progress })
+                                    }
+                                    if (media.syncDiagnostic.isNotEmpty()) {
+                                        var showDetails by remember { mutableStateOf(false) }
+                                        TextButton(onClick = { showDetails = !showDetails }) {
+                                            Text(if (showDetails) "Ocultar diagnóstico Wi-Fi" else "Diagnóstico Wi-Fi")
+                                        }
+                                        if (showDetails) Text(media.syncDiagnostic)
+                                    }
                                 }
                                 if (media.available.isNotEmpty()) item { Text("Disponíveis nos óculos") }
                                 items(media.available) { name -> Text(name) }

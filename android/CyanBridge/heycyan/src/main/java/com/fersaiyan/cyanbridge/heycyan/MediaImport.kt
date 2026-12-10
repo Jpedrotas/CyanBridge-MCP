@@ -53,7 +53,7 @@ internal class MediaDownload(
 internal class LocalMediaStore(private val directory: File) {
     fun entries(): List<File> = directory.listFiles().orEmpty().filter(File::isDirectory)
         .flatMap { device -> device.listFiles().orEmpty().filter(File::isDirectory) }
-        .flatMap { item -> item.listFiles().orEmpty().filter { it.isFile && it.name != ".partial" } }
+        .flatMap { item -> item.listFiles().orEmpty().filter { it.isFile && !it.name.startsWith('.') } }
         .sortedByDescending(File::lastModified)
 
     fun owns(file: File): Boolean {

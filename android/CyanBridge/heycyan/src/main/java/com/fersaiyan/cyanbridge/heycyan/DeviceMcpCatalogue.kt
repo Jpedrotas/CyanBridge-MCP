@@ -61,6 +61,8 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
                         put("size", item.size)
                         put("inline_available", item.size <= maxBytes)
                         put("range_available", !item.mime.startsWith("image/"))
+                        if (item.mime == "audio/opus") put("ogg_supported", true)
+                        if (item.mime.startsWith("video/")) put("frame_supported", true)
                         put("added_ms", item.added)
                         put("source_ms", item.source)
                     })
@@ -70,7 +72,7 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
         }
     }
 
-    fun content(id: String?, maxBytes: Int = LOCAL_MEDIA_BYTES, offset: Long? = null): JsonObject {
+    fun content(id: String?, maxBytes: Int = LOCAL_MEDIA_BYTES, offset: Long? = null, ogg: Boolean = false, frameMs: Long? = null): JsonObject {
         val selection = synchronized(this) {
             if (id == null) approved.entries.filter { it.value.mime.startsWith("image/") }
                 .maxWithOrNull(compareBy<Map.Entry<String, Approved>> { it.value.source }.thenBy { it.key })
@@ -79,11 +81,32 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
         } ?: error(if (snapshot.localCount == 0) "catalogue_empty" else "media_not_authorized")
 
         val (key, item) = selection
+        check(store.owns(item.file) && item.file.lastModified() == item.modified && item.file.length() == item.size)
+        if (ogg || frameMs != null) {
+            require(offset == null)
+            val bytes = if (ogg) {
+                require(item.mime == "audio/opus" && frameMs == null)
+                val audio = RecordingAudio.derivative(item.file) ?: error("media_format_unavailable")
+                check(audio.isFile && audio.canonicalFile == audio.absoluteFile)
+                if (audio.length() > maxBytes) error("media_too_large")
+                audio.readBytes()
+            } else {
+                require(item.mime.startsWith("video/"))
+                extractVideoFrame(item.file, checkNotNull(frameMs))
+            }
+            if (bytes.size > maxBytes) error("media_too_large")
+            check(store.owns(item.file) && item.file.lastModified() == item.modified && item.file.length() == item.size)
+            synchronized(this) { check(approved[key] == item) }
+            return buildJsonObject {
+                put("type", if (ogg) "audio" else "image")
+                put("mimeType", if (ogg) "audio/ogg" else "image/jpeg")
+                put("data", Base64.getEncoder().encodeToString(bytes))
+            }
+        }
         val start = offset ?: 0L
         if (offset == null && item.size > maxBytes) error("media_too_large")
         require(offset == null || (!item.mime.startsWith("image/") && start in 0 until item.size))
         val length = (item.size - start).coerceAtMost(if (offset == null) maxBytes.toLong() else minOf(maxBytes, RANGE_MEDIA_BYTES).toLong()).toInt()
-        check(store.owns(item.file) && item.file.lastModified() == item.modified && item.file.length() == item.size)
         val data = java.io.RandomAccessFile(item.file, "r").use { input ->
             check(input.length() == item.size)
             input.seek(start)

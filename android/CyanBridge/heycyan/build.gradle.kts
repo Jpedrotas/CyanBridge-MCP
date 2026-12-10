@@ -31,7 +31,7 @@ kotlin {
 // Build the same wire codecs as the original app without bringing its Android graph into this APK.
 val syncProtocolSources by tasks.registering(Sync::class) {
     from("../shared/src/commonMain/kotlin") {
-        include("**/AqcHotspotProtocol.kt", "**/GlassesWifiNotify.kt", "**/HeyCyanSyncChecks.kt")
+        include("**/AqcHotspotProtocol.kt", "**/GlassesWifiNotify.kt", "**/HeyCyanSyncChecks.kt", "**/OggOpusMuxer.kt")
     }
     into(layout.buildDirectory.dir("generated/heycyanProtocol"))
 }

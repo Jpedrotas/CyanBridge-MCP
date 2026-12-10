@@ -33,6 +33,8 @@ class RemoteCaptureTest {
         val request = buildJsonObject { put("confirmed", true); put("request_id", "video-start-01") }
         fun status() = capture.invoke("get_recording_status", buildJsonObject {})
         assertEquals(JsonPrimitive("remote_control_disabled"), capture.invoke("start_video", request)["status"])
+        val authorizedIds = mutableListOf<String>()
+        capture.onAuthorizedRecording = { authorizedIds.add(it) }
         capture.allow(true)
         assertEquals(JsonPrimitive("explicit_confirmation_required"),
             capture.invoke("start_video", buildJsonObject {})["status"])
@@ -49,6 +51,7 @@ class RemoteCaptureTest {
         assertEquals(listOf(CaptureCommand.START_VIDEO, CaptureCommand.STOP_VIDEO), sent)
         assertEquals(JsonPrimitive("complete"), status()["status"])
         assertEquals(JsonPrimitive("new-file-id"), status()["media_id"])
+        assertTrue(authorizedIds.isEmpty())
     }
     @Test
     fun unavailableIndexDoesNotPreventPhotoAndCannotYieldAnOldId() = runBlocking {
@@ -131,7 +134,10 @@ class RemoteCaptureTest {
             assertEquals(listOf(CaptureCommand.START_VIDEO, CaptureCommand.STOP_VIDEO), sent)
             1 to "new-video-id"
         }, readCounts = { countsBefore }, elapsed = { 100L }, log = {})
+        val authorizedIds = mutableListOf<String>()
+        capture.onAuthorizedRecording = { authorizedIds.add(it) }
         capture.allow(true)
+        capture.allowRecordingSharing(true)
         capture.invoke("start_video", request("video-ff-001"))
         val possible = awaitResult(capture, "recording_possible")
         assertEquals(JsonPrimitive(false), possible["recording_confirmed"])
@@ -148,6 +154,7 @@ class RemoteCaptureTest {
         assertEquals(JsonPrimitive("ble_media_count"), result["confirmation_source"])
         assertEquals(JsonPrimitive("new-video-id"), result["media_id"])
         assertFalse(capture.canStop)
+        assertEquals(listOf("new-video-id"), authorizedIds)
     }
 
     private fun request(id: String) = buildJsonObject { put("confirmed", true); put("request_id", id) }

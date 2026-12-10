@@ -77,10 +77,27 @@ class MainActivity : ComponentActivity() {
                             if (!glasses.active) {
                                 item {
                                     Button(enabled = !glasses.scanning, onClick = glasses::scan) { Text("Procurar novamente") }
+                                    TextButton(onClick = glasses::scanDiagnostic) { Text("Diagnóstico BLE sem filtros") }
+                                    if (glasses.scanning) TextButton(onClick = glasses::stopScan) { Text("Parar pesquisa") }
+                                    if (glasses.diagnostics) Text("Emparelhamento de áudio não confirma compatibilidade BLE. O diagnóstico só lista serviços e características.")
                                 }
                                 items(glasses.devices, key = { it.address }) { device ->
-                                    Button(onClick = { glasses.connect(device) }) { Text(device.name) }
+                                    if (glasses.diagnostics) {
+                                        BleDiagnosticDevice(device, onInspect = { glasses.diagnose(device) })
+                                        if (glasses.validatedDiagnostic == device.address) {
+                                            Button(onClick = { glasses.connect(device) }) { Text("Ligar dados HeyCyan") }
+                                        }
+                                    } else {
+                                        Button(onClick = { glasses.connect(device) }) { Text(device.name) }
+                                        if (device.bonded && device.rssi == null) Text("Emparelhado no Android · sem anúncio BLE observado")
+                                    }
                                 }
+                            } else if (!glasses.connected) {
+                                item { TextButton(onClick = glasses::disconnect) { Text("Cancelar ligação BLE") } }
+                            }
+                            if (glasses.gattDetails.isNotEmpty() && (glasses.diagnostics || !glasses.active)) {
+                                item { Text("Serviços e características GATT") }
+                                items(glasses.gattDetails) { line -> Text(line) }
                             }
                             if (glasses.connected) {
                                 val media = glasses.media
@@ -95,6 +112,7 @@ class MainActivity : ComponentActivity() {
                                         Text("Sincronização automática")
                                     }
                                     Button(onClick = media::request) { Text("Sincronizar agora") }
+                                    TextButton(onClick = glasses::disconnect) { Text("Desligar BLE") }
                                     Text(media.transfer)
                                 }
                                 if (media.available.isNotEmpty()) item { Text("Disponíveis nos óculos") }

@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -112,7 +113,32 @@ class MainActivity : ComponentActivity() {
                                         Text("Sincronização automática")
                                     }
                                     Button(onClick = media::request) { Text("Sincronizar agora") }
-                                    TextButton(onClick = glasses::disconnect) { Text("Desligar BLE") }
+                                    val disconnectScope = androidx.compose.runtime.rememberCoroutineScope()
+                                    TextButton(onClick = {
+                                        disconnectScope.launch {
+                                            media.stopRecordingBeforeDisconnect()
+                                            glasses.disconnect()
+                                        }
+                                    }) { Text("Desligar BLE") }
+                                    if (service != null && service.mcp.mode != DeviceMcpMode.PRIVATE) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            Switch(checked = media.capture.enabled, onCheckedChange = media.capture::allow)
+                                            Text("Autorizar captura por voz nesta sessão")
+                                        }
+                                    }
+                                    if (media.clockStatus.isNotEmpty()) Text(media.clockStatus)
+                                    Text(media.capture.description)
+                                    if (media.capture.canStop) {
+                                        var duration by androidx.compose.runtime.remember { mutableStateOf<Long?>(null) }
+                                        androidx.compose.runtime.LaunchedEffect(media.capture.canStop) {
+                                            while (true) {
+                                                duration = media.capture.durationMs()
+                                                kotlinx.coroutines.delay(1_000)
+                                            }
+                                        }
+                                        duration?.let { Text("Duração: ${it / 1_000} s") }
+                                        Button(onClick = media.capture::stopLocally) { Text("Parar gravação") }
+                                    }
                                     Text(media.transfer)
                                     if (media.syncDiagnostic.isNotEmpty()) Text(media.syncDiagnostic)
                                 }

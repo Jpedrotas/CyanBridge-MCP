@@ -29,7 +29,7 @@ class GlassesService : Service() {
     override fun onCreate() {
         super.onCreate()
         glasses = HeyCyanConnection(applicationContext)
-        mcp = DeviceMcpSession(applicationContext)
+        mcp = DeviceMcpSession(applicationContext, glasses.media.capture)
         glasses.keepReconnecting = { mcp.mode == DeviceMcpMode.PERMANENT }
         glasses.media.onCommitted = mcp::committed
         scope.launch {
@@ -41,9 +41,16 @@ class GlassesService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "stop_recording") {
+            glasses.media.capture.stopLocally()
+            return START_NOT_STICKY
+        }
         if (intent?.action == "stop") {
             mcp.stop()
-            stopSelf()
+            scope.launch {
+                kotlinx.coroutines.withTimeoutOrNull(9_000) { glasses.media.capture.stopBeforeDisconnect() }
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         val notifications = getSystemService(NotificationManager::class.java)
@@ -54,12 +61,15 @@ class GlassesService : Service() {
         val stop = PendingIntent.getService(
             this, 1, Intent(this, GlassesService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE,
         )
+        val stopRecording = PendingIntent.getService(this, 2,
+            Intent(this, GlassesService::class.java).setAction("stop_recording"), PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, "glasses")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("CyanBridge HeyCyan")
             .setContentText("Sessão dos óculos e acesso MCP. Usa Terminar para revogar o acesso.")
             .setContentIntent(open)
             .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Parar gravação", stopRecording).build())
             .addAction(Notification.Action.Builder(null, "Terminar", stop).build())
             .build()
         startForeground(1, notification)

@@ -24,8 +24,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
 
-internal class DeviceMcpSession(private val context: Context) {
+internal class DeviceMcpSession(private val context: Context, private val capture: RemoteCapture) {
     private val catalogue = DeviceMcpCatalogue(LocalMediaStore(File(context.noBackupFilesDir, "glasses-media")))
     private val settings = PermanentSharing(context)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -33,7 +35,7 @@ internal class DeviceMcpSession(private val context: Context) {
     @Volatile private var server: DeviceMcpServer? = null
     private var expiration: Job? = null
     @Volatile private var deadline = 0L
-    val tunnel = AndroidTunnelSession(context, catalogue) { server != null && SystemClock.elapsedRealtime() < deadline }
+    val tunnel = AndroidTunnelSession(context, catalogue, ::captureTool) { sharing() }
 
     var mode by mutableStateOf(DeviceMcpMode.PRIVATE)
         private set
@@ -81,8 +83,8 @@ internal class DeviceMcpSession(private val context: Context) {
             val sessionToken = newToken()
             val expiresAt = if (value == DeviceMcpMode.PERMANENT) Long.MAX_VALUE
                 else SystemClock.elapsedRealtime() + 30 * 60_000
-            val localServer = DeviceMcpServer(sessionToken, DeviceMcpProtocol(catalogue), unexpired = {
-                SystemClock.elapsedRealtime() < expiresAt
+            val localServer = DeviceMcpServer(sessionToken, DeviceMcpProtocol(catalogue, capture = ::captureTool), unexpired = {
+                sharing()
             })
             deadline = expiresAt
             server = localServer
@@ -112,6 +114,13 @@ internal class DeviceMcpSession(private val context: Context) {
             reset()
             message = "Não foi possível iniciar a sessão MCP local."
         }
+    }
+
+    private fun sharing() = server != null && SystemClock.elapsedRealtime() < deadline
+
+    private fun captureTool(name: String, args: JsonObject): JsonObject = runBlocking(Dispatchers.Main.immediate) {
+        if (sharing()) capture.invoke(name, args)
+        else buildJsonObject { put("status", "session_expired") }
     }
 
     fun snapshot(value: PhoneSnapshot) { catalogue.snapshot = value }
@@ -153,6 +162,7 @@ internal class DeviceMcpSession(private val context: Context) {
 
     private fun reset() {
         deadline = 0
+        capture.allow(false)
         tunnel.disconnect()
         catalogue.setMode(DeviceMcpMode.PRIVATE)
         refreshAuthorizations()

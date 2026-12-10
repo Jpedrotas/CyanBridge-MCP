@@ -46,10 +46,6 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
     @Synchronized
     fun approvedIds(): Set<String> = approved.keys.toSet()
 
-    private fun fileId(file: File, source: Long, size: Long): String = MessageDigest.getInstance("SHA-256")
-        .digest("${file.path}\u0000$source\u0000$size".toByteArray())
-        .joinToString("") { "%02x".format(it) }
-
     @Synchronized
     fun list(limit: Int, kind: String?, before: String?): JsonObject {
         val sorted = approved.entries.sortedWith(
@@ -108,6 +104,10 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
     }
 
     companion object {
+        fun fileId(file: File, source: Long, size: Long): String = MessageDigest.getInstance("SHA-256")
+            .digest("${file.path}\u0000$source\u0000$size".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
         private val INLINE_IMAGES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
 
         // HeyCyan filenames use yyyyMMddHHmmss with optional fractional milliseconds.
@@ -117,7 +117,8 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
             return runCatching {
                 val format = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { isLenient = false }
                 val time = format.parse(digits.take(14))?.time ?: return null
-                time + (digits.drop(14).take(3).toIntOrNull() ?: 0)
+                if (time < 1_577_836_800_000L || time > System.currentTimeMillis() + 86_400_000L) return null
+                time + (digits.drop(14).take(3).padEnd(3, '0').toIntOrNull() ?: 0)
             }.getOrNull()
         }
 

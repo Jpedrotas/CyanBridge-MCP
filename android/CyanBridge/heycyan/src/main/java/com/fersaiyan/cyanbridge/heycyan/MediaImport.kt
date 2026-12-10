@@ -64,11 +64,15 @@ internal class LocalMediaStore(private val directory: File) {
         return file.isFile && file.canonicalFile.toPath() == expected
     }
 
+    fun target(device: String, item: RemoteMedia): File =
+        File(File(File(directory, digest(device)), digest(item.path)), item.name)
+
     suspend fun reconcile(
         device: String,
         source: GlassesMediaSource,
         onListed: suspend (List<RemoteMedia>) -> Unit = {},
         onCommitted: suspend (File) -> Unit = {},
+        include: (RemoteMedia) -> Boolean = { true },
         progress: suspend (String, Long, Long) -> Unit = { _, _, _ -> },
     ): Int {
         val scope = currentCoroutineContext()
@@ -76,10 +80,10 @@ internal class LocalMediaStore(private val directory: File) {
             .sortedWith(compareBy<RemoteMedia> { it.kind }.thenByDescending { it.name })
         onListed(remote)
         var imported = 0
-        for (item in remote) {
+        for (item in remote.filter(include)) {
             scope.ensureActive()
-            val itemDirectory = File(File(directory, digest(device)), digest(item.path))
-            val target = File(itemDirectory, item.name)
+            val target = target(device, item)
+            val itemDirectory = checkNotNull(target.parentFile)
             if (target.isFile) continue
             if (!itemDirectory.mkdirs() && !itemDirectory.isDirectory) throw IOException("storage")
             val partial = File(itemDirectory, ".partial")

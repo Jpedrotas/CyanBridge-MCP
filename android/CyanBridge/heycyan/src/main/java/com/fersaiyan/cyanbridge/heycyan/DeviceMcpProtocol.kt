@@ -6,6 +6,7 @@ internal class DeviceMcpProtocol(
     private val catalogue: DeviceMcpCatalogue,
     private val maxMediaBytes: Int = Int.MAX_VALUE,
     private val photoWidget: String? = null,
+    private val capture: ((String, JsonObject) -> JsonObject)? = null,
 ) {
     fun handle(body: String): JsonObject? {
         val request = runCatching { Json.parseToJsonElement(body) }.getOrNull()
@@ -28,6 +29,7 @@ internal class DeviceMcpProtocol(
                     putJsonArray("tools") {
                         schemas.forEach(::add)
                         if (photoWidget != null) add(widgetTool)
+                        if (capture != null) captureSchemas.forEach(::add)
                     }
                 }
                 "resources/list" -> buildJsonObject {
@@ -62,7 +64,14 @@ internal class DeviceMcpProtocol(
 
     private fun invoke(params: JsonObject): JsonObject {
         val name = params["name"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException()
-        val args = params["arguments"]?.jsonObject.orEmpty()
+        val args = params["arguments"]?.jsonObject ?: buildJsonObject {}
+        if (capture != null && (name == "get_recording_status" || CaptureCommand.entries.any { it.tool == name })) {
+            val result = capture.invoke(name, args)
+            return buildJsonObject {
+                put("structuredContent", result)
+                putJsonArray("content") { add(text(result.toString())) }
+            }
+        }
         val viewPhoto = name == "show_photo" && photoWidget != null
         if (name in setOf("get_media", "get_latest_photo") || viewPhoto) {
             val id = if (name == "get_latest_photo") null else args["media_id"]?.jsonPrimitive?.contentOrNull
@@ -146,16 +155,21 @@ internal class DeviceMcpProtocol(
         private val supported = setOf("2025-11-25", "2025-06-18", "2025-03-26")
 
         private fun schema(name: String, description: String, properties: JsonObject = buildJsonObject {},
-                           required: String? = null) = buildJsonObject {
+                           required: String? = null, mutation: Boolean = false) = buildJsonObject {
             put("name", name)
             put("description", description)
             putJsonObject("inputSchema") {
                 put("type", "object")
                 put("properties", properties)
-                if (required != null) putJsonArray("required") { add(JsonPrimitive(required)) }
+                if (required != null || mutation) putJsonArray("required") {
+                    required?.let { add(JsonPrimitive(it)) }
+                    if (mutation) add(JsonPrimitive("confirmed"))
+                }
+                if (mutation) put("additionalProperties", false)
             }
             putJsonObject("annotations") {
-                put("readOnlyHint", true)
+                put("readOnlyHint", !mutation)
+                if (mutation) put("idempotentHint", true)
                 put("destructiveHint", false)
                 put("openWorldHint", false)
             }
@@ -166,6 +180,23 @@ internal class DeviceMcpProtocol(
                 buildJsonObject { putJsonObject("media_id") { put("type", "string") } }) +
                 ("_meta" to buildJsonObject { putJsonObject("ui") { put("resourceUri", WIDGET_URI) } }),
         )
+
+        private val captureSchemas = CaptureCommand.entries.map { command ->
+            val action = when (command) {
+                CaptureCommand.PHOTO -> "Take one photo"
+                CaptureCommand.START_VIDEO -> "Start recording video"
+                CaptureCommand.STOP_VIDEO -> "Stop the active video recording and import the file"
+                CaptureCommand.START_AUDIO -> "Start recording audio on the glasses"
+                CaptureCommand.STOP_AUDIO -> "Stop the active audio recording and import the file"
+            }
+            schema(command.tool, "$action only after a direct, explicit user request. " +
+                "Use one unique request_id per user request and reuse it for transport retries. " +
+                "Poll get_recording_status for BLE confirmation and the new local media ID.",
+                buildJsonObject {
+                    putJsonObject("request_id") { put("type", "string"); put("pattern", "^[A-Za-z0-9_-]{8,80}$") }
+                    putJsonObject("confirmed") { put("type", "boolean"); put("const", true) }
+                }, "request_id", mutation = true)
+        } + schema("get_recording_status", "Get recording or capture state, BLE confirmation, duration, and new local media ID")
 
         private val schemas = listOf(
             schema("get_status", "Get the current glasses connection status"),

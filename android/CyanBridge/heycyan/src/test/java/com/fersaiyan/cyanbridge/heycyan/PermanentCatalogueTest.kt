@@ -15,9 +15,9 @@ class PermanentCatalogueTest {
     fun restoresOnlyApprovedPhotosAndUsesCaptureOrderAcrossRestarts() {
         val root = temp.newFolder()
         val store = LocalMediaStore(root)
-        val newer = file(root, "first", "20261210100100000.jpg", "new", 10_000)
-        val older = file(root, "second", "20261210100000000.jpg", "old", 20_000)
-        val privatePhoto = file(root, "third", "20261210100200000.jpg", "private", 30_000)
+        val newer = file(root, "first", "20241210100100000.jpg", "new", 10_000)
+        val older = file(root, "second", "20241210100000000.jpg", "old", 20_000)
+        val privatePhoto = file(root, "third", "20241210100200000.jpg", "private", 30_000)
         val original = DeviceMcpCatalogue(store)
         original.setMode(DeviceMcpMode.PERMANENT)
         assertTrue(original.approve(newer, automatic = true))
@@ -39,6 +39,49 @@ class PermanentCatalogueTest {
         assertFalse(restored.findPreviouslyApproved(approved).contains(older))
         restored.setMode(DeviceMcpMode.PRIVATE)
         assertThrows(IllegalStateException::class.java) { restored.content(id) }
+    }
+
+    @Test
+    fun usesImportTimeForLegacyClockDates() {
+        val root = temp.newFolder()
+        val importedAt = 1_767_225_600_000L
+        val valid = file(root, "first", "20241210100100000.jpg", "old", importedAt - 1_000)
+        val invalid = file(root, "second", "20000101100000000.jpg", "new", importedAt)
+        val catalogue = DeviceMcpCatalogue(LocalMediaStore(root))
+        catalogue.setMode(DeviceMcpMode.PERMANENT)
+        assertTrue(catalogue.approve(valid))
+        assertTrue(catalogue.approve(invalid))
+        val first = catalogue.list(2, "image", null).getValue("items").jsonArray.first().jsonObject
+        assertEquals(importedAt, first.getValue("source_ms").jsonPrimitive.long)
+        assertEquals("new", Base64.getDecoder().decode(catalogue.content(null).getValue("data").jsonPrimitive.content).decodeToString())
+    }
+
+    @Test
+    fun publishesCaptureToolsOnlyWhenConnectedToTheControlService() {
+        val catalogue = DeviceMcpCatalogue(LocalMediaStore(temp.newFolder()))
+        val list = """{"jsonrpc":"2.0","id":9,"method":"tools/list"}"""
+        fun tools(protocol: DeviceMcpProtocol) =
+            protocol.handle(list)!!.getValue("result").jsonObject.getValue("tools").jsonArray.map { it.jsonObject }
+        assertFalse(tools(DeviceMcpProtocol(catalogue)).any { it["name"] == JsonPrimitive("capture_photo") })
+        val withCapture = DeviceMcpProtocol(catalogue, capture = { _, _ -> buildJsonObject {} })
+        for (command in CaptureCommand.entries) {
+            val tool = tools(withCapture).single { it["name"] == JsonPrimitive(command.tool) }
+            val annotations = tool.getValue("annotations").jsonObject
+            assertEquals(JsonPrimitive(false), annotations["readOnlyHint"])
+            val required = tool.getValue("inputSchema").jsonObject.getValue("required").jsonArray
+            assertEquals(setOf(JsonPrimitive("confirmed"), JsonPrimitive("request_id")), required.toSet())
+        }
+        assertTrue(tools(withCapture).any { it["name"] == JsonPrimitive("get_recording_status") })
+    }
+
+    @Test
+    fun validatesCommandReplyAgainstTheExpectedWorkMode() {
+        assertTrue(CaptureReply(1, 0, 2).confirms(CaptureCommand.START_VIDEO))
+        assertTrue(CaptureReply(1, 0, 8).confirms(CaptureCommand.START_AUDIO))
+        assertFalse(CaptureReply(1, 0, 2).confirms(CaptureCommand.START_AUDIO))
+        assertFalse(CaptureReply(1, 0, 8).confirms(CaptureCommand.STOP_AUDIO))
+        assertTrue(CaptureReply(1, 0, 0).confirms(CaptureCommand.STOP_VIDEO))
+        assertFalse(CaptureReply(1, 1, 0).confirms(CaptureCommand.PHOTO))
     }
 
     @Test

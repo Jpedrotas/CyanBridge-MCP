@@ -37,6 +37,7 @@ import kotlinx.coroutines.sync.withLock
 internal class AndroidTunnelSession(
     private val context: Context,
     private val catalogue: DeviceMcpCatalogue,
+    private val capture: (String, kotlinx.serialization.json.JsonObject) -> kotlinx.serialization.json.JsonObject,
     private val sharing: () -> Boolean,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -110,6 +111,7 @@ internal class AndroidTunnelSession(
                     val server = DeviceMcpServer(
                         token, DeviceMcpProtocol(
                             servedCatalogue, maxMediaBytes = 6 * 1024 * 1024,
+                            capture = capture.takeUnless { diagnostic },
                             photoWidget = context.assets.open("mcp-photo.html").bufferedReader().use { it.readText() },
                         ),
                         unexpired = sharing, onResponse = ::recordResponse,

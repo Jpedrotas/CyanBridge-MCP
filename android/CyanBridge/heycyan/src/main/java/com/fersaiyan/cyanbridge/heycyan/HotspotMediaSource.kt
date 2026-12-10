@@ -28,6 +28,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class GlassesHotspot(context: Context) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 
+    fun vpnActive(): Boolean = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
     suspend fun <T> use(
         credentials: AqcHotspotProtocol.HotspotCredentials,
         reportedIp: () -> String?,

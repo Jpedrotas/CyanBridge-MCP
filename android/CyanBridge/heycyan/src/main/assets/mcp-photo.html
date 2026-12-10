@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="pt">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fotografia CyanBridge</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; }
+  img { display: block; max-width: 100%; max-height: 65vh; margin: auto; }
+  img[hidden] { display: none; }
+</style>
+<p id="status">A aguardar a fotografia…</p>
+<img id="photo" alt="Fotografia original do catálogo CyanBridge" hidden>
+<script>
+  const send = (message) => parent.postMessage({jsonrpc: "2.0", ...message}, "*");
+  const photo = document.getElementById("photo");
+  const status = document.getElementById("status");
+  const mimeTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+  let ready = false;
+  addEventListener("message", ({source, data}) => {
+    if (source !== parent || !data || data.jsonrpc !== "2.0") return;
+    if (data.id === 1 && data.result?.protocolVersion === "2026-01-26" && !ready) {
+      ready = true;
+      send({method: "ui/notifications/initialized"});
+    }
+    if (!ready) return;
+    if (data.method === "ui/resource-teardown") {
+      photo.removeAttribute("src");
+      send({id: data.id, result: {}});
+    }
+    if (data.method !== "ui/notifications/tool-result") return;
+    const image = Array.isArray(data.params?.content) && data.params.content.find(
+      (part) => part?.type === "image" && mimeTypes.has(part.mimeType) &&
+        typeof part.data === "string" && part.data.length <= 7000000 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data)
+    );
+    if (!image) {
+      status.textContent = "Fotografia indisponível.";
+      return;
+    }
+    photo.src = "data:" + image.mimeType + ";base64," + image.data;
+    photo.hidden = false;
+    status.hidden = true;
+  });
+  const resize = new ResizeObserver(() => {
+    if (ready) send({method: "ui/notifications/size-changed", params: {width: document.body.clientWidth, height: document.body.scrollHeight}});
+  });
+  resize.observe(document.body);
+  send({id: 1, method: "ui/initialize", params: {
+    protocolVersion: "2026-01-26",
+    appInfo: {name: "CyanBridge photo", version: "1.0.0"},
+    appCapabilities: {}
+  }});
+</script>
+</html>

@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (GlassesService.current == null && PermanentSharing(this).enabled) startSession("restore")
         setContent {
             val service = GlassesService.current
             val glasses = service?.glasses
@@ -69,7 +70,7 @@ class MainActivity : ComponentActivity() {
                             }
                         } else {
                             item {
-                                Button(onClick = { stopService(Intent(this@MainActivity, GlassesService::class.java)) }) {
+                                Button(onClick = { startService(Intent(this@MainActivity, GlassesService::class.java).setAction("stop")) }) {
                                     Text("Terminar sessão")
                                 }
                             }
@@ -90,7 +91,7 @@ class MainActivity : ComponentActivity() {
                                         Text("Nos óculos: ${counts.photos} fotos, ${counts.videos} vídeos, ${counts.audio} gravações")
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        Switch(checked = media.automatic, onCheckedChange = { media.automatic = it })
+                                        Switch(checked = media.automatic, onCheckedChange = media::setAutomaticSync)
                                         Text("Sincronização automática")
                                     }
                                     Button(onClick = media::request) { Text("Sincronizar agora") }

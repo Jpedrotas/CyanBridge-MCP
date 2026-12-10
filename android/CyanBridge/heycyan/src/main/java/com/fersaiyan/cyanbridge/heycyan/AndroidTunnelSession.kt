@@ -108,7 +108,10 @@ internal class AndroidTunnelSession(
                     val servedCatalogue = if (diagnostic) withContext(Dispatchers.IO) { diagnosticCatalogue() } else catalogue
                     val token = token()
                     val server = DeviceMcpServer(
-                        token, DeviceMcpProtocol(servedCatalogue, maxMediaBytes = 6 * 1024 * 1024),
+                        token, DeviceMcpProtocol(
+                            servedCatalogue, maxMediaBytes = 6 * 1024 * 1024,
+                            photoWidget = context.assets.open("mcp-photo.html").bufferedReader().use { it.readText() },
+                        ),
                         unexpired = sharing, onResponse = ::recordResponse,
                     )
                     listener = server

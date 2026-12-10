@@ -33,7 +33,7 @@ internal fun OpenAiTunnelPanel(session: DeviceMcpSession) {
 
     TextButton(onClick = { editing = true }, enabled = !tunnel.active) { Text("Configurar túnel") }
     if (tunnel.active) {
-        Button(onClick = tunnel::disconnect) { Text("Desligar túnel") }
+        Button(onClick = session::disarmTunnel) { Text("Desligar túnel") }
     } else {
         Button(onClick = { connectDiagnostic = false }, enabled = tunnel.configured && mayShare) {
             Text("Ligar à OpenAI")
@@ -57,6 +57,7 @@ internal fun OpenAiTunnelPanel(session: DeviceMcpSession) {
                 )
                 Text("Usa apenas uma chave de execução com acesso ao túnel.")
                 if (tunnel.configured) TextButton(onClick = {
+                    session.disarmTunnel()
                     tunnel.forget()
                     editing = false
                     key = ""
@@ -67,6 +68,7 @@ internal fun OpenAiTunnelPanel(session: DeviceMcpSession) {
         confirmButton = { TextButton(
             enabled = id.isNotBlank() && key.isNotBlank(),
             onClick = {
+                session.disarmTunnel()
                 tunnel.save(id, key)
                 editing = false
                 key = ""
@@ -89,7 +91,7 @@ internal fun OpenAiTunnelPanel(session: DeviceMcpSession) {
             }) },
             confirmButton = { TextButton(onClick = {
                 connectDiagnostic = null
-                tunnel.connect(diagnostic)
+                session.connectTunnel(diagnostic)
             }, enabled = mayShare) { Text("Ligar") } },
             dismissButton = { TextButton(onClick = { connectDiagnostic = null }) { Text("Cancelar") } },
         )

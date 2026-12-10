@@ -8,6 +8,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,6 +27,8 @@ import java.io.File
 internal fun PixelMcpPanel(session: DeviceMcpSession?, files: List<File>, onStart: () -> Unit) {
     val context = LocalContext.current
     var assistedConsent by remember { mutableStateOf(false) }
+    var permanentConsent by remember { mutableStateOf(false) }
+    var startAtBoot by remember { mutableStateOf(false) }
     var choose by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<File?>(null) }
     var message by remember { mutableStateOf("") }
@@ -38,15 +43,18 @@ internal fun PixelMcpPanel(session: DeviceMcpSession?, files: List<File>, onStar
         DeviceMcpMode.PRIVATE -> Text("Modo privado")
         DeviceMcpMode.MANUAL -> Text("Partilha manual")
         DeviceMcpMode.ASSISTED -> Text("Sessão assistida")
+        DeviceMcpMode.PERMANENT -> Text("Autorização permanente")
     }
     if (session.mode == DeviceMcpMode.PRIVATE) {
         Button(onClick = { session.start(DeviceMcpMode.MANUAL) }) { Text("Iniciar partilha manual") }
         Button(onClick = { assistedConsent = true }) { Text("Iniciar sessão assistida") }
+        Button(onClick = { permanentConsent = true }) { Text("Ativar autorização permanente") }
         if (session.message.isNotEmpty()) Text(session.message)
     } else {
         session.endpoint?.let { Text(it) }
         Text(if (session.internet) "Internet do Android disponível." else "Android sem Internet validada.")
         Text(session.message)
+        Text(session.authorizationStatus)
         TextButton(onClick = {
             val token = session.token ?: return@TextButton
             val clipboard = context.getSystemService(ClipboardManager::class.java)
@@ -68,6 +76,24 @@ internal fun PixelMcpPanel(session: DeviceMcpSession?, files: List<File>, onStar
 
     OpenAiTunnelPanel(session)
     if (message.isNotEmpty()) Text(message)
+    if (permanentConsent) AlertDialog(
+        onDismissRequest = { permanentConsent = false },
+        title = { Text("Autorizar permanentemente") },
+        text = {
+            Column {
+                Text("As novas fotografias importadas e os ficheiros autorizados neste modo ficam disponíveis até terminares a partilha. Se ligares o túnel normal, a app pode voltar a ligá-lo automaticamente. Os ficheiros só são enviados quando um cliente autorizado os pede.")
+                Row {
+                    Checkbox(checked = startAtBoot, onCheckedChange = { startAtBoot = it })
+                    Text("Retomar após reiniciar o Android")
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = {
+            permanentConsent = false
+            session.enablePermanent(startAtBoot)
+        }) { Text("Autorizar") } },
+        dismissButton = { TextButton(onClick = { permanentConsent = false }) { Text("Cancelar") } },
+    )
     if (assistedConsent) AlertDialog(
         onDismissRequest = { assistedConsent = false },
         title = { Text("Autorizar novas fotografias") },

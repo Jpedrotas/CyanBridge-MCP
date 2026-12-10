@@ -64,9 +64,10 @@ internal class DeviceMcpServer(
             if (headers.put(name, line.substring(split + 1).trim()) != null) return reply(socket, 400)
         }
         if ("origin" in headers || headers["host"] != "127.0.0.1:$port") return reply(socket, 403)
-        if (!unexpired() || !MessageDigest.isEqual(headers["authorization"].orEmpty().toByteArray(), "Bearer $token".toByteArray())) {
+        if (!MessageDigest.isEqual(headers["authorization"].orEmpty().toByteArray(), "Bearer $token".toByteArray())) {
             return reply(socket, 401)
         }
+        if (!unexpired()) return reply(socket, 401, """{"error":"session_expired"}""".toByteArray())
         if (request[0] != "POST") return reply(socket, 405)
         if ("transfer-encoding" in headers ||
             headers["content-type"]?.substringBefore(';')?.trim() != "application/json"
@@ -76,7 +77,7 @@ internal class DeviceMcpServer(
         val body = ByteArray(length)
         DataInputStream(input).readFully(body)
         val response = protocol.handle(body.decodeToString())
-        if (!unexpired()) return reply(socket, 403)
+        if (!unexpired()) return reply(socket, 403, """{"error":"session_expired"}""".toByteArray())
         if (response == null) {
             reply(socket, 202)
         } else {

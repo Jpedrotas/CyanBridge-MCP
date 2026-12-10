@@ -5,6 +5,7 @@ import kotlinx.serialization.json.*
 internal class DeviceMcpProtocol(
     private val catalogue: DeviceMcpCatalogue,
     private val maxMediaBytes: Int = Int.MAX_VALUE,
+    private val photoWidget: String? = null,
 ) {
     fun handle(body: String): JsonObject? {
         val request = runCatching { Json.parseToJsonElement(body) }.getOrNull()
@@ -23,7 +24,23 @@ internal class DeviceMcpProtocol(
             val result = when (method) {
                 "initialize" -> initialize(request["params"] as? JsonObject ?: JsonObject(emptyMap()))
                 "ping" -> buildJsonObject {}
-                "tools/list" -> buildJsonObject { putJsonArray("tools") { schemas.forEach(::add) } }
+                "tools/list" -> buildJsonObject {
+                    putJsonArray("tools") {
+                        schemas.forEach(::add)
+                        if (photoWidget != null) add(widgetTool)
+                    }
+                }
+                "resources/list" -> buildJsonObject {
+                    putJsonArray("resources") { if (photoWidget != null) add(widgetResource()) }
+                }
+                "resources/templates/list" -> buildJsonObject { putJsonArray("resourceTemplates") {} }
+                "resources/read" -> {
+                    val uri = (request["params"] as? JsonObject)?.get("uri")
+                    if (photoWidget == null || uri != JsonPrimitive(WIDGET_URI)) {
+                        return error(id, -32002, "Resource not found")
+                    }
+                    buildJsonObject { putJsonArray("contents") { add(widgetResource(photoWidget)) } }
+                }
                 "tools/call" -> invoke(request["params"] as? JsonObject ?: return error(id, -32602, "Invalid params"))
                 else -> return error(id, -32601, "Method not found")
             }
@@ -36,21 +53,40 @@ internal class DeviceMcpProtocol(
     private fun initialize(params: JsonObject): JsonObject = buildJsonObject {
         val version = (params["protocolVersion"] as? JsonPrimitive)?.contentOrNull
         put("protocolVersion", version?.takeIf { it in supported } ?: "2025-11-25")
-        putJsonObject("capabilities") { putJsonObject("tools") {} }
+        putJsonObject("capabilities") {
+            putJsonObject("tools") {}
+            if (photoWidget != null) putJsonObject("resources") {}
+        }
         putJsonObject("serverInfo") { put("name", "CyanBridge-MCP"); put("version", "0.1.0") }
     }
 
     private fun invoke(params: JsonObject): JsonObject {
         val name = params["name"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException()
         val args = params["arguments"]?.jsonObject.orEmpty()
-        if (name == "get_media" || name == "get_latest_photo") {
-            val id = if (name == "get_media") args["media_id"]?.jsonPrimitive?.contentOrNull
-                ?.takeIf { Regex("[0-9a-f]{64}").matches(it) } ?: throw IllegalArgumentException() else null
-            return runCatching { catalogue.content(id, maxMediaBytes) }.fold(
+        val viewPhoto = name == "show_photo" && photoWidget != null
+        if (name in setOf("get_media", "get_latest_photo") || viewPhoto) {
+            val id = if (name == "get_latest_photo") null else args["media_id"]?.jsonPrimitive?.contentOrNull
+            require(id == null || Regex("[0-9a-f]{64}").matches(id))
+            if (name == "get_media") requireNotNull(id)
+            return runCatching {
+                catalogue.content(id, maxMediaBytes).also {
+                    if (viewPhoto) check(it["type"] == JsonPrimitive("image"))
+                }
+            }.fold(
                 onSuccess = { buildJsonObject { putJsonArray("content") { add(it) } } },
-                onFailure = { buildJsonObject {
+                onFailure = { failure -> buildJsonObject {
                     put("isError", true)
-                    putJsonArray("content") { add(text("No matching item in the shared catalogue")) }
+                    val code = when (failure.message) {
+                        "catalogue_empty" -> "catalogue_empty"
+                        "media_not_authorized" -> "media_not_authorized"
+                        else -> "media_unavailable"
+                    }
+                    putJsonObject("_meta") { put("cyanbridge/error", code) }
+                    putJsonArray("content") { add(text(when (code) {
+                        "catalogue_empty" -> "O catálogo local está vazio."
+                        "media_not_authorized" -> "Nenhuma fotografia ou ficheiro correspondente foi autorizado."
+                        else -> "O ficheiro autorizado está indisponível ou excede o limite de transferência."
+                    })) }
                 } },
             )
         }
@@ -85,6 +121,18 @@ internal class DeviceMcpProtocol(
         }
     }
 
+    private fun widgetResource(html: String? = null) = buildJsonObject {
+        put("uri", WIDGET_URI)
+        put("mimeType", "text/html;profile=mcp-app")
+        if (html == null) put("name", "Fotografia CyanBridge") else put("text", html)
+        putJsonObject("_meta") {
+            putJsonObject("ui") { putJsonObject("csp") {
+                putJsonArray("connectDomains") {}
+                putJsonArray("resourceDomains") {}
+            } }
+        }
+    }
+
     private fun text(value: String) = buildJsonObject { put("type", "text"); put("text", value) }
 
     private fun error(id: JsonElement, code: Int, message: String) = buildJsonObject {
@@ -94,6 +142,7 @@ internal class DeviceMcpProtocol(
     }
 
     companion object {
+        private const val WIDGET_URI = "ui://cyanbridge/photo-v1.html"
         private val supported = setOf("2025-11-25", "2025-06-18", "2025-03-26")
 
         private fun schema(name: String, description: String, properties: JsonObject = buildJsonObject {},
@@ -111,6 +160,12 @@ internal class DeviceMcpProtocol(
                 put("openWorldHint", false)
             }
         }
+
+        private val widgetTool = JsonObject(
+            schema("show_photo", "Show an authorised original photo in a compatible text client; defaults to the latest",
+                buildJsonObject { putJsonObject("media_id") { put("type", "string") } }) +
+                ("_meta" to buildJsonObject { putJsonObject("ui") { put("resourceUri", WIDGET_URI) } }),
+        )
 
         private val schemas = listOf(
             schema("get_status", "Get the current glasses connection status"),

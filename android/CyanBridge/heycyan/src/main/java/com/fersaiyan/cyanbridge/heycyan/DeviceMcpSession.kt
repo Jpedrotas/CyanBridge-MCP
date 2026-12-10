@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import android.util.Log
+import kotlinx.coroutines.withContext
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.compose.runtime.getValue
@@ -25,6 +27,7 @@ import kotlinx.coroutines.launch
 
 internal class DeviceMcpSession(private val context: Context) {
     private val catalogue = DeviceMcpCatalogue(LocalMediaStore(File(context.noBackupFilesDir, "glasses-media")))
+    private val settings = PermanentSharing(context)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var server: DeviceMcpServer? = null
@@ -43,12 +46,41 @@ internal class DeviceMcpSession(private val context: Context) {
     var token: String? = null
         private set
 
+    fun enablePermanent(startAtBoot: Boolean) {
+        if (!settings.enable(startAtBoot)) {
+            message = "Não foi possível guardar a autorização permanente."
+            return
+        }
+        start(DeviceMcpMode.PERMANENT)
+    }
+
+    fun restorePermanent(): Boolean {
+        if (!settings.enabled) return false
+        if (mode == DeviceMcpMode.PERMANENT) return true
+        start(DeviceMcpMode.PERMANENT)
+        return mode == DeviceMcpMode.PERMANENT
+    }
+
+    fun connectTunnel(diagnostic: Boolean) {
+        if (mode == DeviceMcpMode.PERMANENT && !settings.rememberTunnel(!diagnostic)) {
+            message = "Não foi possível guardar a opção do túnel."
+            return
+        }
+        tunnel.connect(diagnostic)
+    }
+
+    fun disarmTunnel() {
+        settings.rememberTunnel(false)
+        tunnel.disconnect()
+    }
+
     fun start(value: DeviceMcpMode) {
-        stop()
+        reset()
         if (value == DeviceMcpMode.PRIVATE) return
         try {
             val sessionToken = newToken()
-            val expiresAt = SystemClock.elapsedRealtime() + 30 * 60_000
+            val expiresAt = if (value == DeviceMcpMode.PERMANENT) Long.MAX_VALUE
+                else SystemClock.elapsedRealtime() + 30 * 60_000
             val localServer = DeviceMcpServer(sessionToken, DeviceMcpProtocol(catalogue), unexpired = {
                 SystemClock.elapsedRealtime() < expiresAt
             })
@@ -58,34 +90,72 @@ internal class DeviceMcpSession(private val context: Context) {
             mode = value
             token = sessionToken
             endpoint = "http://127.0.0.1:${localServer.port}/mcp"
-            message = "Sessão MCP local ativa durante 30 minutos."
+            message = if (value == DeviceMcpMode.PERMANENT) "Autorização permanente ativa."
+                else "Sessão MCP local ativa durante 30 minutos."
             expiration = scope.launch {
+                if (value == DeviceMcpMode.PERMANENT) {
+                    val files = withContext(Dispatchers.IO) { catalogue.findPreviouslyApproved(settings.approvals()) }
+                    if (server !== localServer) return@launch
+                    files.forEach { catalogue.approve(it) }
+                    refreshAuthorizations()
+                    if (settings.tunnel) tunnel.connect(diagnostic = false)
+                }
                 while (SystemClock.elapsedRealtime() < expiresAt) {
                     internet = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
                         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
                     delay(5_000)
                 }
-                stop()
+                reset()
+                message = "Sessão expirada. Inicia uma nova sessão para voltar a partilhar."
             }
         } catch (_: Exception) {
-            stop()
+            reset()
             message = "Não foi possível iniciar a sessão MCP local."
         }
     }
 
     fun snapshot(value: PhoneSnapshot) { catalogue.snapshot = value }
 
-    fun committed(file: File) { runCatching { catalogue.approve(file, automatic = true) } }
+    var authorizationStatus by mutableStateOf("Nenhum ficheiro autorizado.")
+        private set
+
+    private fun refreshAuthorizations() {
+        val count = catalogue.approvedIds().size
+        authorizationStatus = if (count == 0) "Nenhum ficheiro autorizado."
+            else "$count ficheiros autorizados nesta sessão."
+    }
+
+    fun committed(file: File) { approveInternal(file, automatic = true) }
 
     fun approve(file: File) {
-        val added = runCatching { catalogue.approve(file) }.getOrDefault(false)
-        message = if (added) "Ficheiro disponível na sessão MCP." else "Ficheiro indisponível ou acima do limite."
+        message = if (approveInternal(file, automatic = false)) "Ficheiro disponível na sessão MCP."
+            else "Ficheiro indisponível, fora da autorização ou acima do limite."
+    }
+
+    private fun approveInternal(file: File, automatic: Boolean): Boolean {
+        if (server == null || SystemClock.elapsedRealtime() >= deadline) return false
+        val started = SystemClock.elapsedRealtime()
+        val added = runCatching { catalogue.approve(file, automatic) }.getOrDefault(false)
+        if (!added) return false
+        if (mode == DeviceMcpMode.PERMANENT &&
+            !settings.rememberApprovals(settings.approvals() + catalogue.approvedIds())) {
+            message = "O ficheiro está disponível, mas não foi possível guardar a autorização."
+        }
+        refreshAuthorizations()
+        Log.i("CyanBridgeMedia", "catalogue_available_ms=${SystemClock.elapsedRealtime() - started}")
+        return true
     }
 
     fun stop() {
+        reset()
+        if (!settings.disable()) message = "Partilha interrompida. Falha ao guardar a revogação."
+    }
+
+    private fun reset() {
         deadline = 0
         tunnel.disconnect()
         catalogue.setMode(DeviceMcpMode.PRIVATE)
+        refreshAuthorizations()
         ChatGptPhotoProvider.revoke(context)
         runCatching { server?.close() }
         server = null
@@ -99,7 +169,7 @@ internal class DeviceMcpSession(private val context: Context) {
     }
 
     fun close() {
-        stop()
+        reset()
         tunnel.close()
         scope.cancel()
     }

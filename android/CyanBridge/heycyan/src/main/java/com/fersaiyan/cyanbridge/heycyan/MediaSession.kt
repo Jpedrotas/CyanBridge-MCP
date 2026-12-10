@@ -37,14 +37,21 @@ internal class MediaSession(private val context: Context) {
     var onCommitted: (File) -> Unit = {}
     private val store = LocalMediaStore(File(context.noBackupFilesDir, "glasses-media"))
     private val hotspot = GlassesHotspot(context)
-    private val photoHint = Channel<Unit>(Channel.CONFLATED)
+    private val photoHint = Channel<Long>(Channel.CONFLATED)
     private val requested = Channel<Unit>(Channel.CONFLATED)
     private var job: Job? = null
     private var closingJob: Job? = null
     private var pendingCredentials: CompletableDeferred<AqcHotspotProtocol.HotspotCredentials>? = null
     private val framing = HotspotAnnouncementFrames()
 
-    var automatic by mutableStateOf(false)
+    private val preferences = context.getSharedPreferences("local-sync", Context.MODE_PRIVATE)
+    var automatic by mutableStateOf(preferences.getBoolean("automatic", false))
+        private set
+
+    fun setAutomaticSync(value: Boolean) {
+        automatic = value
+        preferences.edit().putBoolean("automatic", value).apply()
+    }
     var counts by mutableStateOf<MediaCounts?>(null)
         private set
     var battery by mutableStateOf<Int?>(null)
@@ -104,7 +111,11 @@ internal class MediaSession(private val context: Context) {
             val sessionJob = coroutineContext[Job]
             val captureListener = object : GlassesDeviceNotifyListener() {
                 override fun parseData(cmdType: Int, response: GlassesDeviceNotifyRsp) {
-                    if (response.loadData.getOrNull(6) == 2.toByte()) photoHint.trySend(Unit)
+                    if (response.loadData.getOrNull(6) == 2.toByte()) {
+                        val observed = SystemClock.elapsedRealtime()
+                        Log.i("CyanBridgeMedia", "capture_ble_hint_elapsed_ms=$observed")
+                        photoHint.trySend(observed)
+                    }
                 }
             }
             sdk.addOutDeviceListener(7109, captureListener)
@@ -119,11 +130,11 @@ internal class MediaSession(private val context: Context) {
             var nextAttempt = 0L
             var nextBattery = 0L
             var manual = false
-            var capture = false
+            var captureAt: Long? = null
             try {
                 while (isActive) {
                     manual = requested.tryReceive().isSuccess || manual
-                    capture = photoHint.tryReceive().isSuccess || capture
+                    captureAt = photoHint.tryReceive().getOrNull() ?: captureAt
                     val now = SystemClock.elapsedRealtime()
                     if (now >= nextBattery) {
                         sdk.syncBattery()
@@ -133,11 +144,15 @@ internal class MediaSession(private val context: Context) {
                     counts = current
                     val hasMedia = current != null && (current.photos > 0 || current.videos > 0 || current.audio > 0)
                     val shouldImport = automatic && now >= nextAttempt &&
-                        (capture || (hasMedia && (current != lastImported || now - lastSuccessful >= 120_000L)))
+                        (captureAt != null || (hasMedia && (current != lastImported || now - lastSuccessful >= 120_000L)))
                     if (manual || shouldImport) {
                         syncing = true
+                        val started = SystemClock.elapsedRealtime()
                         try {
                             val count = transferLock.withLock { import(device, sdk) }
+                            val completed = SystemClock.elapsedRealtime()
+                            Log.i("CyanBridgeMedia", "import_elapsed_ms=${completed - started} new_items=$count" +
+                                (captureAt?.let { " ble_hint_to_import_end_ms=${completed - it}" } ?: ""))
                             transfer = "$count ficheiros novos guardados."
                             lastImported = current
                             lastSuccessful = SystemClock.elapsedRealtime()
@@ -155,11 +170,11 @@ internal class MediaSession(private val context: Context) {
                         }
                     }
                     manual = false
-                    capture = false
+                    captureAt = null
                     withTimeoutOrNull(5_000) {
                         select<Unit> {
                             requested.onReceive { manual = true }
-                            photoHint.onReceive { capture = true }
+                            photoHint.onReceive { captureAt = it }
                         }
                     }
                 }

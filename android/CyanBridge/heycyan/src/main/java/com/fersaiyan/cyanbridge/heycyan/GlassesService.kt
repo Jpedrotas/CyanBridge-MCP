@@ -30,6 +30,7 @@ class GlassesService : Service() {
         super.onCreate()
         glasses = HeyCyanConnection(applicationContext)
         mcp = DeviceMcpSession(applicationContext)
+        glasses.keepReconnecting = { mcp.mode == DeviceMcpMode.PERMANENT }
         glasses.media.onCommitted = mcp::committed
         scope.launch {
             snapshotFlow {
@@ -56,14 +57,19 @@ class GlassesService : Service() {
         val notification = Notification.Builder(this, "glasses")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("CyanBridge HeyCyan")
-            .setContentText("Sessão Bluetooth e sincronização local")
+            .setContentText("Sessão dos óculos e acesso MCP. Usa Terminar para revogar o acesso.")
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Terminar", stop).build())
             .build()
         startForeground(1, notification)
+        val firstStart = current !== this
         current = this
-        if (intent?.action != "mcp") glasses.scan()
+        if (firstStart && mcp.restorePermanent()) {
+            glasses.restoreSelected()
+        } else if (intent?.action !in setOf("mcp", "restore")) {
+            glasses.scan()
+        }
         return START_NOT_STICKY
     }
 

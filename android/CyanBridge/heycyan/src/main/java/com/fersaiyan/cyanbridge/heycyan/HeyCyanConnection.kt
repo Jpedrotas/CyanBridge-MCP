@@ -47,6 +47,7 @@ internal class HeyCyanConnection(private val context: Context) {
     private var selectedAddress: String? = null
     private var retryTarget: NearbyGlasses? = null
     private var retriesRemaining = 0
+    var keepReconnecting: () -> Boolean = { false }
     private val broadcasts = LocalBroadcastManager.getInstance(context)
     private val scanTimeout = Runnable { stopScan() }
     private val retry = Runnable { retryTarget?.let(::connectSelected) }
@@ -153,7 +154,16 @@ internal class HeyCyanConnection(private val context: Context) {
         if (active || device !in found) return
         main.removeCallbacks(retry)
         retryTarget = device
+        PermanentSharing(context).rememberDevice(device)
         retriesRemaining = 0
+        connectSelected(device)
+    }
+
+    fun restoreSelected() {
+        if (active || !hasPermissions()) return
+        val device = PermanentSharing(context).device() ?: return
+        retryTarget = device
+        retriesRemaining = 3
         connectSelected(device)
     }
 
@@ -180,12 +190,13 @@ internal class HeyCyanConnection(private val context: Context) {
     private fun retryConnection() {
         clearConnection()
         main.removeCallbacks(retry)
-        if (retryTarget == null || retriesRemaining == 0) {
+        if (retryTarget == null || (retriesRemaining == 0 && !keepReconnecting())) {
             retryTarget = null
             status = "Ligação interrompida. Selecione os óculos para tentar novamente."
             return
         }
-        val wait = when (retriesRemaining--) { 3 -> 3_000L; 2 -> 10_000L; else -> 25_000L }
+        val wait = when (retriesRemaining) { 3 -> 3_000L; 2 -> 10_000L; 1 -> 25_000L; else -> 60_000L }
+        if (retriesRemaining > 0) retriesRemaining--
         status = "Ligação interrompida. A tentar restabelecer o Bluetooth…"
         main.postDelayed(retry, wait)
     }

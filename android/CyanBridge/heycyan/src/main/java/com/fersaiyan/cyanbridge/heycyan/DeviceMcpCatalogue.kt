@@ -3,12 +3,14 @@ package com.fersaiyan.cyanbridge.heycyan
 import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
+import java.text.SimpleDateFormat
+import java.util.Locale
 import kotlinx.serialization.json.*
 
-internal enum class DeviceMcpMode { PRIVATE, MANUAL, ASSISTED }
+internal enum class DeviceMcpMode { PRIVATE, MANUAL, ASSISTED, PERMANENT }
 
 internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
-    private data class Approved(val file: File, val mime: String, val size: Long, val added: Long, val source: Long)
+    private data class Approved(val file: File, val mime: String, val size: Long, val added: Long, val source: Long, val modified: Long)
 
     @Volatile var snapshot = PhoneSnapshot(false, null, false, false, 0)
     private var mode = DeviceMcpMode.PRIVATE
@@ -22,20 +24,31 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
 
     @Synchronized
     fun approve(file: File, automatic: Boolean = false): Boolean {
-        if (mode == DeviceMcpMode.PRIVATE || (automatic && mode != DeviceMcpMode.ASSISTED)) return false
+        if (mode == DeviceMcpMode.PRIVATE || (automatic && mode !in setOf(DeviceMcpMode.ASSISTED, DeviceMcpMode.PERMANENT))) return false
         if (!store.owns(file)) return false
         val mime = mediaMime(file) ?: return false
         if (automatic && !mime.startsWith("image/")) return false
         val size = file.length()
         val limit = if (mime.startsWith("image/")) 5L * 1024 * 1024 else 16L * 1024 * 1024
         if (size !in 1..limit) return false
-        val source = file.lastModified()
-        val id = MessageDigest.getInstance("SHA-256")
-            .digest("${file.path}\u0000$source\u0000$size".toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        approved[id] = Approved(file, mime, size, System.currentTimeMillis(), source)
+        val modified = file.lastModified()
+        val id = fileId(file, modified, size)
+        approved[id] = Approved(file, mime, size, System.currentTimeMillis(),
+            captureTime(file.name) ?: modified, modified)
         return true
     }
+
+    fun findPreviouslyApproved(ids: Set<String>): List<File> =
+        if (ids.isEmpty()) emptyList() else store.entries().filter {
+            store.owns(it) && fileId(it, it.lastModified(), it.length()) in ids
+        }
+
+    @Synchronized
+    fun approvedIds(): Set<String> = approved.keys.toSet()
+
+    private fun fileId(file: File, source: Long, size: Long): String = MessageDigest.getInstance("SHA-256")
+        .digest("${file.path}\u0000$source\u0000$size".toByteArray())
+        .joinToString("") { "%02x".format(it) }
 
     @Synchronized
     fun list(limit: Int, kind: String?, before: String?): JsonObject {
@@ -66,10 +79,11 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
                 .maxWithOrNull(compareBy<Map.Entry<String, Approved>> { it.value.source }.thenBy { it.key })
                 ?.toPair()
             else approved[id]?.let { id to it }
-        } ?: error("No matching item in the shared catalogue")
+        } ?: error(if (snapshot.localCount == 0) "catalogue_empty" else "media_not_authorized")
+
         val (key, item) = selection
         require(item.size <= maxBytes)
-        check(store.owns(item.file) && item.file.lastModified() == item.source && item.file.length() == item.size)
+        check(store.owns(item.file) && item.file.lastModified() == item.modified && item.file.length() == item.size)
         val data = item.file.inputStream().use { input ->
             val bytes = ByteArray(item.size.toInt())
             java.io.DataInputStream(input).readFully(bytes)
@@ -95,6 +109,17 @@ internal class DeviceMcpCatalogue(private val store: LocalMediaStore) {
 
     companion object {
         private val INLINE_IMAGES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
+
+        // HeyCyan filenames use yyyyMMddHHmmss with optional fractional milliseconds.
+        private fun captureTime(name: String): Long? {
+            val digits = name.takeWhile { it in '0'..'9' }
+            if (digits.length < 14) return null
+            return runCatching {
+                val format = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { isLenient = false }
+                val time = format.parse(digits.take(14))?.time ?: return null
+                time + (digits.drop(14).take(3).toIntOrNull() ?: 0)
+            }.getOrNull()
+        }
 
         fun mediaMime(file: File): String? = when (file.extension.lowercase()) {
             "jpg", "jpeg" -> "image/jpeg"

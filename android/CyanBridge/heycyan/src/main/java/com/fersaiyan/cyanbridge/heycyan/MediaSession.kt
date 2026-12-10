@@ -20,6 +20,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -44,41 +48,49 @@ internal class MediaSession(private val context: Context) {
     private val framing = HotspotAnnouncementFrames()
 
     private var selected: NearbyGlasses? = null
+    private var activeImport: Job? = null
+    private var transferExitAt: Long? = null
+    private data class IndexSnapshot(val items: List<RemoteMedia>, val observedAt: Long)
+    private var indexSnapshot: IndexSnapshot? = null
 
     suspend fun stopRecordingBeforeDisconnect() {
         capture.allow(false)
         withTimeoutOrNull(9_000) { capture.stopBeforeDisconnect() }
     }
     val capture = RemoteCapture(scope, { selected != null },
-        send = { command ->
-            transferLock.withLock {
-                val result = CompletableDeferred<CaptureReply>()
-                LargeDataHandler.getInstance().glassesControl(byteArrayOf(0x02, 0x01, command.opcode)) { _, reply ->
-                    if (reply != null) result.complete(CaptureReply(reply.dataType, reply.errorCode, reply.workTypeIng))
-                }
-                withTimeoutOrNull(4_000) { result.await() }
-            }
+        send = { command, onSent ->
+            if (command.starts) transferLock.withLock {
+                waitAfterTransfer()
+                sendCapture(command, onSent)
+            } else sendCapture(command, onSent)
         },
         baseline = {
-            val device = checkNotNull(selected)
-            var paths = emptySet<String>()
-            transferLock.withLock {
-                import(device, LargeDataHandler.getInstance(), indexOnly = true, onIndex = { items ->
-                    paths = items.mapTo(mutableSetOf(), RemoteMedia::path)
-                })
+            activeImport?.cancel()
+            val snapshot = indexSnapshot
+            if (snapshot == null || SystemClock.elapsedRealtime() - snapshot.observedAt > 120_000L) null
+            else transferLock.withLock {
+                waitAfterTransfer()
+                val observed = readCounts(LargeDataHandler.getInstance())
+                val indexed = MediaCounts(
+                    snapshot.items.count { it.kind == MediaKind.PHOTO },
+                    snapshot.items.count { it.kind == MediaKind.VIDEO },
+                    snapshot.items.count { it.kind == MediaKind.AUDIO },
+                )
+                if (observed == indexed) snapshot.items.mapTo(mutableSetOf(), RemoteMedia::path) else null
             }
-            paths
         },
         finish = { kind, before ->
             val device = checkNotNull(selected)
             var matches = emptyList<RemoteMedia>()
             var id: String? = null
             repeat(2) { attempt ->
-                if (matches.isEmpty()) {
+                if (attempt == 0 || (before != null && matches.isEmpty())) {
                     if (attempt > 0) kotlinx.coroutines.delay(1_500)
                     transferLock.withLock {
-                        import(device, LargeDataHandler.getInstance(), include = { it.kind == kind && it.path !in before }, onIndex = { items ->
-                            matches = items.filter { it.kind == kind && it.path !in before }
+                        import(device, LargeDataHandler.getInstance(), include = { before == null || (it.kind == kind && it.path !in before) }, onIndex = { items ->
+                            val paths = items.mapTo(mutableSetOf(), RemoteMedia::path)
+                            matches = if (before == null || !paths.containsAll(before)) emptyList()
+                            else items.filter { it.kind == kind && it.path !in before }
                         }, onImported = { file ->
                             if (matches.singleOrNull()?.let { store.target(device.address, it) } == file) {
                                 id = DeviceMcpCatalogue.fileId(file, file.lastModified(), file.length())
@@ -213,7 +225,18 @@ internal class MediaSession(private val context: Context) {
                         syncing = true
                         val started = SystemClock.elapsedRealtime()
                         try {
-                            val count = transferLock.withLock { import(device, sdk) }
+                            val count = supervisorScope {
+                                val attempt = async { transferLock.withLock {
+                                    if (capture.busy) throw CancellationException("capture_priority")
+                                    import(device, sdk)
+                                } }
+                                activeImport = attempt
+                                try {
+                                    attempt.await()
+                                } finally {
+                                    activeImport = null
+                                }
+                            }
                             val completed = SystemClock.elapsedRealtime()
                             Log.i("CyanBridgeMedia", "import_elapsed_ms=${completed - started} new_items=$count" +
                                 (captureAt?.let { " ble_hint_to_import_end_ms=${completed - it}" } ?: ""))
@@ -223,7 +246,8 @@ internal class MediaSession(private val context: Context) {
                             nextAttempt = 0L
                             consecutiveFailures = 0
                         } catch (error: CancellationException) {
-                            throw error
+                            if (!currentCoroutineContext().isActive) throw error
+                            transfer = "Sincronização suspensa para o comando BLE."
                         } catch (error: Exception) {
                             val failure = error as? SyncFailure
                             val stage = failure?.stage ?: "Armazenamento local"
@@ -257,6 +281,7 @@ internal class MediaSession(private val context: Context) {
 
     fun stop() {
         selected = null
+        indexSnapshot = null
         capture.disconnected()
         job?.let {
             it.cancel()
@@ -277,6 +302,20 @@ internal class MediaSession(private val context: Context) {
         scope.cancel()
     }
 
+    private suspend fun waitAfterTransfer() {
+        transferExitAt?.let { delay((1_500L - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0L)) }
+    }
+
+    private suspend fun sendCapture(command: CaptureCommand, onSent: () -> Unit): CaptureReply? {
+        check(selected != null)
+        val result = CompletableDeferred<CaptureReply>()
+        LargeDataHandler.getInstance().glassesControl(byteArrayOf(0x02, 0x01, command.opcode)) { _, reply ->
+            if (reply != null) result.complete(CaptureReply(reply.dataType, reply.errorCode, reply.workTypeIng))
+        }
+        onSent()
+        return withTimeoutOrNull(4_000) { result.await() }
+    }
+
     private suspend fun readCounts(sdk: LargeDataHandler): MediaCounts? {
         val result = CompletableDeferred<MediaCounts?>()
         sdk.glassesControl(byteArrayOf(0x02, 0x04)) { _, reply ->
@@ -288,11 +327,11 @@ internal class MediaSession(private val context: Context) {
     private suspend fun import(
         device: NearbyGlasses,
         sdk: LargeDataHandler,
-        indexOnly: Boolean = false,
         include: (RemoteMedia) -> Boolean = { true },
         onIndex: (List<RemoteMedia>) -> Unit = {},
         onImported: (File) -> Unit = {},
     ): Int {
+        waitAfterTransfer()
         var modeSent = false
         syncDiagnostic = ""
         val versions = CompletableDeferred<Pair<String?, String?>>()
@@ -351,14 +390,11 @@ internal class MediaSession(private val context: Context) {
                 transfer = "A consultar os ficheiros dos óculos…"
             }) { source ->
                 transfer = "A consultar os ficheiros dos óculos…"
-                if (indexOnly) {
-                    onIndex(source.list())
-                    return@use 0
-                }
                 withContext(Dispatchers.IO) {
                     var lastProgress = 0L
                     store.reconcile(device.address, source, onListed = { items ->
                         withContext(Dispatchers.Main.immediate) {
+                            indexSnapshot = IndexSnapshot(items, SystemClock.elapsedRealtime())
                             onIndex(items)
                             available = items.map(RemoteMedia::name)
                         }
@@ -387,7 +423,10 @@ internal class MediaSession(private val context: Context) {
             pendingCredentials = null
             announcement.cancel()
             sdk.removeOutDeviceListener(7108)
-            if (modeSent) runCatching { sdk.glassesControl(AqcHotspotProtocol.EXIT_TRANSFER_MODE) { _, _ -> } }
+            if (modeSent) {
+                transferExitAt = SystemClock.elapsedRealtime()
+                runCatching { sdk.glassesControl(AqcHotspotProtocol.EXIT_TRANSFER_MODE) { _, _ -> } }
+            }
         }
     }
 

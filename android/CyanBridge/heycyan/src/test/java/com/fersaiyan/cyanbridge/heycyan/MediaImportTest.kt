@@ -113,6 +113,26 @@ class MediaImportTest {
     }
 
     @Test
+    fun requestsConnectionCloseAndDistinguishesTruncatedHeadersFromBody() {
+        val missingHeaders = FakeHttp(200, headerError = java.io.EOFException())
+        val headerError = assertThrows(SyncFailure::class.java) {
+            HotspotMediaSource("192.168.4.1") { missingHeaders }.list()
+        }
+        assertEquals("Cabeçalhos HTTP :80 /files/media.config", headerError.stage)
+        assertEquals("EOFException", headerError.detail)
+        assertEquals("close", missingHeaders.getRequestProperty("Connection"))
+        assertTrue(missingHeaders.closed)
+
+        val truncated = FakeHttp(200, "IMG_001.jpg", declaredLength = 100)
+        val bodyError = assertThrows(SyncFailure::class.java) {
+            HotspotMediaSource("192.168.4.1") { truncated }.list()
+        }
+        assertEquals("Corpo HTTP :80 /files/media.config", bodyError.stage)
+        assertEquals("EOFException", bodyError.detail)
+        assertTrue(truncated.closed)
+    }
+
+    @Test
     fun reassemblesAndChecksCrcOfSplitTransferReply() {
         val frame = byteArrayOf(0xbc.toByte(), 0x41, 1, 0, 0xff.toByte(), 0x41, 3)
         val parser = HotspotAnnouncementFrames()
@@ -136,10 +156,19 @@ class MediaImportTest {
         }
     }
 
-    private class FakeHttp(private val status: Int, private val body: String = "") :
+    private class FakeHttp(
+        private val status: Int,
+        private val body: String = "",
+        private val declaredLength: Long = -1,
+        private val headerError: java.io.IOException? = null,
+    ) :
         HttpURLConnection(URL("http://192.168.4.1/")) {
         var closed = false
-        override fun getResponseCode() = status
+        override fun getResponseCode(): Int {
+            headerError?.let { throw it }
+            return status
+        }
+        override fun getContentLengthLong() = declaredLength
         override fun getInputStream() = body.byteInputStream()
         override fun disconnect() { closed = true }
         override fun usingProxy() = false

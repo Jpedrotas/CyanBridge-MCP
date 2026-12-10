@@ -34,13 +34,13 @@ internal data class CaptureReply(val type: Int, val error: Int, val work: Int) {
 internal class RemoteCapture(
     private val scope: CoroutineScope,
     private val connected: () -> Boolean,
-    private val send: suspend (CaptureCommand) -> CaptureReply?,
-    private val baseline: suspend () -> Set<String>,
-    private val finish: suspend (MediaKind, Set<String>) -> Pair<Int, String?>,
+    private val send: suspend (CaptureCommand, () -> Unit) -> CaptureReply?,
+    private val baseline: suspend () -> Set<String>?,
+    private val finish: suspend (MediaKind, Set<String>?) -> Pair<Int, String?>,
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
     private val log: (String) -> Unit = { Log.i("CyanBridgeMedia", it) },
 ) {
-    private data class Take(val id: String, val kind: MediaKind, val before: Set<String>, val sentAt: Long)
+    private data class Take(val id: String, val kind: MediaKind, val before: Set<String>?, val sentAt: Long)
     private var take: Take? = null
     private var job: Job? = null
     private var stopRequested = false
@@ -49,6 +49,9 @@ internal class RemoteCapture(
     private var operation: String? = null
     private var mediaId: String? = null
     private var outcome = "idle"
+    private var bleSent = false
+    private var commandConfirmed = false
+    private var importError: String? = null
     private var reply: CaptureReply? = null
     private val requests = mutableMapOf<String, CaptureCommand>()
 
@@ -69,8 +72,9 @@ internal class RemoteCapture(
 
     fun stopLocally() {
         val current = take
-        if (current == null && job?.isActive == true && outcome == "preparing") {
+        if (job?.isActive == true && outcome == "accepted") {
             job?.cancel()
+            clearTake()
             update("cancelled", "Captura cancelada antes do comando BLE.")
         } else if (current != null) {
             stopRequested = true
@@ -83,6 +87,10 @@ internal class RemoteCapture(
         mediaId = null
         operation = null
         finalDuration = null
+        bleSent = false
+        commandConfirmed = false
+        importError = null
+        reply = null
         enabled = false
         job?.cancel()
         clearTake()
@@ -129,11 +137,20 @@ internal class RemoteCapture(
         finalDuration = null
         reply = null
         stopRequested = false
-        update("preparing", "A verificar o catálogo dos óculos antes da captura…")
+        bleSent = false
+        commandConfirmed = false
+        importError = null
+        update("accepted", "Pedido aceite. A preparar o envio por BLE…")
         job = scope.launch {
             try {
-                val before = baseline()
-                delay(1_500) // Give the firmware time to exit transfer mode.
+                // Optional evidence only. A missing or unreadable snapshot cannot veto BLE.
+                val before = try {
+                    baseline()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    null
+                }
                 if (!enabled || !connected()) {
                     update("cancelled", "Captura cancelada antes do comando BLE.")
                     return@launch
@@ -143,11 +160,14 @@ internal class RemoteCapture(
                     take = current
                     canStop = true
                 }
-                update("awaiting_ack", "Comando enviado. A aguardar resposta BLE…")
-                reply = send(command)
+                reply = send(command) {
+                    bleSent = true
+                    update("awaiting_ack", "Comando BLE enviado. A aguardar resposta dos óculos…")
+                }
                 log("capture_ble_ack_ms=${elapsed() - current.sentAt} " +
                     "confirmed=${reply?.confirms(command) == true}")
-                if (reply?.confirms(command) == true) {
+                commandConfirmed = reply?.confirms(command) == true
+                if (commandConfirmed) {
                     if (command.kind == MediaKind.PHOTO) import(current)
                     else {
                         confirmedAt = elapsed()
@@ -174,11 +194,18 @@ internal class RemoteCapture(
     private suspend fun stopNow(current: Take) {
         if (!connected()) return
         stopRequested = false
-        update("stopping", "A parar a gravação nos óculos…")
+        bleSent = false
+        commandConfirmed = false
+        reply = null
+        update("stopping", "Pedido de paragem aceite…")
         val command = if (current.kind == MediaKind.VIDEO) CaptureCommand.STOP_VIDEO else CaptureCommand.STOP_AUDIO
         try {
-            reply = send(command)
-            if (reply?.confirms(command) != true) {
+            reply = send(command) {
+                bleSent = true
+                description = "Comando de paragem enviado por BLE…"
+            }
+            commandConfirmed = reply?.confirms(command) == true
+            if (!commandConfirmed) {
                 update("stop_unconfirmed", "Paragem por confirmar. Usa o botão físico se os óculos continuarem a gravar.")
                 return
             }
@@ -195,12 +222,22 @@ internal class RemoteCapture(
     private suspend fun import(current: Take) {
         update("importing", "Comando confirmado. A procurar o novo ficheiro…")
         val ended = elapsed()
-        delay(700)
-        val (matches, id) = finish(current.kind, current.before)
-        mediaId = id
+        delay(1_500)
+        val (matches, id) = try {
+            finish(current.kind, current.before)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val failure = error as? SyncFailure
+            importError = if (failure != null) "${failure.stage} · ${failure.detail}" else error.javaClass.simpleName
+            update("file_pending", "Comando BLE confirmado. Ficheiro pendente · $importError.")
+            return
+        }
+        mediaId = id.takeIf { current.before != null && matches == 1 }
         log("command_to_catalogue_ms=${elapsed() - current.sentAt} " +
             "finalization_to_catalogue_ms=${elapsed() - ended} candidates=$matches")
         when {
+            current.before == null -> update("file_pending", "Comando BLE confirmado. Ficheiro pendente de identificação por falta de índice de referência.")
             matches > 1 -> update("ambiguous", "Há vários ficheiros novos do mesmo tipo. Nenhum foi atribuído ao comando.")
             id == null -> update("file_pending", "Novo ficheiro ainda sem identificação confirmada. Consulta a sincronização.")
             else -> update("complete", "Novo ficheiro guardado no Pixel.")
@@ -223,6 +260,10 @@ internal class RemoteCapture(
         put("remote_control_enabled", enabled)
         put("connected", connected())
         put("operation_id", operation?.let(::JsonPrimitive) ?: JsonNull)
+        put("ble_sent", bleSent)
+        put("command_confirmed", commandConfirmed)
+        put("file_imported", mediaId != null)
+        importError?.let { put("import_error", it) }
         put("media_id", mediaId?.takeIf { error == null }?.let(::JsonPrimitive) ?: JsonNull)
         put("recording_kind", take?.kind?.name?.lowercase()?.let(::JsonPrimitive) ?: JsonNull)
         put("recording_confirmed", take != null && confirmedAt != null && connected())

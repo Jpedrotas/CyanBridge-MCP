@@ -13,6 +13,7 @@ import android.net.wifi.WifiInfo
 import com.fersaiyan.cyanbridge.shared.glasses.AqcHotspotProtocol
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.EOFException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Proxy
@@ -197,7 +198,11 @@ internal class HotspotMediaSource(
                     if (error.stage == "Ligação Wi-Fi") throw error
                     throw SyncFailure(error.stage, "${error.detail} · $attempts tentativa(s)", error)
                 }
-                delay(if (error.detail.contains("HTTP 500")) 6_000 else 2_000)
+                val premature = generateSequence<Throwable>(error) { it.cause }.take(6).any { it is EOFException }
+                val wait = if (premature || error.detail.contains("HTTP 500")) 6_000L else 2_000L
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= wait) throw SyncFailure(error.stage, "${error.detail} · $attempts tentativa(s)", error)
+                delay(wait)
             }
         }
     }
@@ -239,6 +244,8 @@ internal class HotspotMediaSource(
             connectTimeout = 5_000
             readTimeout = 6_000
             setRequestProperty("Accept-Encoding", "identity")
+            // Embedded HTTP firmware can close idle connections without advertising it.
+            setRequestProperty("Connection", "close")
             useCaches = false
         }
     }
@@ -246,23 +253,28 @@ internal class HotspotMediaSource(
     private fun fetch(path: String): Pair<Int, String?> = syncStep("HTTP :80 $path") {
         val connection = connect(path)
         try {
-            val code = connection.responseCode
+            val code = syncStep("Cabeçalhos HTTP :80 $path") { connection.responseCode }
             if (code in 300..399) throw SyncFailure("HTTP :80 $path", "HTTP $code (redirecionamento bloqueado)")
-            code to if (code == 200) connection.inputStream.use {
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val count = it.read(buffer)
-                    if (count < 0) break
-                    if (output.size() + count > 1_048_576) throw SyncFailure("Índice $path", "excede 1 MiB")
-                    output.write(buffer, 0, count)
-                }
-                output.toByteArray().decodeToString()
-            } else null
+            code to if (code == 200) syncStep("Corpo HTTP :80 $path") { readIndexBody(connection, path) } else null
         } finally {
             connection.disconnect()
         }
     }
+
+    private fun readIndexBody(connection: HttpURLConnection, path: String): String =
+        connection.inputStream.use {
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = it.read(buffer)
+                if (count < 0) break
+                if (output.size() + count > 1_048_576) throw SyncFailure("Índice $path", "excede 1 MiB")
+                output.write(buffer, 0, count)
+            }
+            val declared = connection.contentLengthLong
+            if (declared >= 0 && output.size().toLong() < declared) throw EOFException()
+            output.toByteArray().decodeToString()
+        }
 
     override fun open(item: RemoteMedia): MediaDownload = syncStep("Transferência HTTP :80") {
         val connection = connect(item.path)

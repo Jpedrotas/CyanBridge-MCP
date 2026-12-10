@@ -14,9 +14,10 @@ class RemoteCaptureTest {
         val sent = mutableListOf<CaptureCommand>()
         val started = CompletableDeferred<Unit>()
         var now = 100L
-        val capture = RemoteCapture(this, { true }, send = {
-            sent += it
-            when (it) {
+        val capture = RemoteCapture(this, { true }, send = { command, onSent ->
+            sent += command
+            onSent()
+            when (command) {
                 CaptureCommand.START_VIDEO -> {
                     started.complete(Unit)
                     CaptureReply(1, 0, 2)
@@ -35,7 +36,7 @@ class RemoteCaptureTest {
         capture.allow(true)
         assertEquals(JsonPrimitive("explicit_confirmation_required"),
             capture.invoke("start_video", buildJsonObject {})["status"])
-        assertEquals(JsonPrimitive("preparing"), capture.invoke("start_video", request)["status"])
+        assertEquals(JsonPrimitive("accepted"), capture.invoke("start_video", request)["status"])
         assertEquals(JsonPrimitive("duplicate_request"), capture.invoke("start_video", request)["status"])
         withTimeout(5_000) {
             started.await()
@@ -48,5 +49,61 @@ class RemoteCaptureTest {
         assertEquals(listOf(CaptureCommand.START_VIDEO, CaptureCommand.STOP_VIDEO), sent)
         assertEquals(JsonPrimitive("complete"), status()["status"])
         assertEquals(JsonPrimitive("new-file-id"), status()["media_id"])
+    }
+    @Test
+    fun unavailableIndexDoesNotPreventPhotoAndCannotYieldAnOldId() = runBlocking {
+        var sent = 0
+        val capture = RemoteCapture(this, { true }, send = { command, onSent ->
+            assertEquals(CaptureCommand.PHOTO, command)
+            sent++
+            onSent()
+            CaptureReply(1, 0, 1)
+        }, baseline = { throw java.io.EOFException() }, finish = { _, paths ->
+            assertNull(paths)
+            1 to "unverified-id"
+        }, elapsed = { 100L }, log = {})
+        capture.allow(true)
+        capture.invoke("capture_photo", buildJsonObject { put("confirmed", true); put("request_id", "photo-001") })
+        val result = awaitResult(capture, "file_pending")
+        assertEquals(1, sent)
+        assertEquals(JsonPrimitive(true), result["ble_sent"])
+        assertEquals(JsonPrimitive(true), result["command_confirmed"])
+        assertEquals(JsonNull, result["media_id"])
+    }
+
+    @Test
+    fun audioStopIsConfirmedBeforeHttpAndRemainsConfirmedWhenHttpFails() = runBlocking {
+        val sent = mutableListOf<CaptureCommand>()
+        val failedImport = CompletableDeferred<Unit>()
+        val capture = RemoteCapture(this, { true }, send = { command, onSent ->
+            sent += command
+            onSent()
+            CaptureReply(1, 0, if (command == CaptureCommand.START_AUDIO) 8 else 0)
+        }, baseline = { null }, finish = { _, _ ->
+            assertEquals(listOf(CaptureCommand.START_AUDIO, CaptureCommand.STOP_AUDIO), sent)
+            failedImport.await()
+            throw java.io.EOFException("sensitive raw data")
+        }, elapsed = { 100L }, log = {})
+        capture.allow(true)
+        capture.invoke("start_audio", buildJsonObject { put("confirmed", true); put("request_id", "audio-001") })
+        awaitResult(capture, "recording")
+        capture.stopLocally()
+        val importing = awaitResult(capture, "importing")
+        assertEquals(JsonPrimitive(true), importing["command_confirmed"])
+        assertFalse(capture.canStop)
+        failedImport.complete(Unit)
+        val pending = awaitResult(capture, "file_pending")
+        assertEquals(JsonPrimitive(true), pending["command_confirmed"])
+        assertEquals(JsonPrimitive("EOFException"), pending["import_error"])
+        assertEquals(JsonNull, pending["media_id"])
+    }
+
+    private suspend fun awaitResult(capture: RemoteCapture, expected: String): JsonObject = withTimeout(5_000) {
+        var result = capture.invoke("get_recording_status", buildJsonObject {})
+        while (result["status"] != JsonPrimitive(expected)) {
+            kotlinx.coroutines.delay(10)
+            result = capture.invoke("get_recording_status", buildJsonObject {})
+        }
+        result
     }
 }

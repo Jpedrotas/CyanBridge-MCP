@@ -4,9 +4,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.LinkProperties
+import android.os.SystemClock
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.WifiInfo
 import com.fersaiyan.cyanbridge.shared.glasses.AqcHotspotProtocol
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -16,7 +19,9 @@ import java.net.Proxy
 import java.net.URI
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Only the network returned for the selected glasses' exact Wi-Fi specifier can carry requests. */
 @SuppressLint("MissingPermission")
@@ -26,8 +31,11 @@ internal class GlassesHotspot(context: Context) {
     suspend fun <T> use(
         credentials: AqcHotspotProtocol.HotspotCredentials,
         reportedIp: () -> String?,
+        preferAqc: Boolean,
+        onDetail: (String) -> Unit,
         block: suspend (GlassesMediaSource) -> T,
     ): T {
+        val started = SystemClock.elapsedRealtime()
         val available = CompletableDeferred<Network>()
         val link = object : ConnectivityManager.NetworkCallback() {
             @Volatile var network: Network? = null
@@ -38,45 +46,109 @@ internal class GlassesHotspot(context: Context) {
             }
 
             override fun onUnavailable() {
-                available.completeExceptionally(IOException("wifi_unavailable"))
+                available.completeExceptionally(SyncFailure("Associação Wi-Fi", "Android não disponibilizou a rede"))
             }
 
             override fun onLost(network: Network) {
                 if (this.network == network) this.network = null
             }
         }
-        val specifier = WifiNetworkSpecifier.Builder().setSsid(credentials.ssid)
-            .setWpa2Passphrase(credentials.password).build()
-        val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .setNetworkSpecifier(specifier).build()
-        connectivity.requestNetwork(request, link, 28_000)
+        val request = syncStep("Pedido Wi-Fi") {
+            val specifier = WifiNetworkSpecifier.Builder().setSsid(credentials.ssid)
+                .setWpa2Passphrase(credentials.password).build()
+            NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specifier).build()
+        }
+        syncStep("Pedido Wi-Fi") { connectivity.requestNetwork(request, link, 28_000) }
         try {
-            val network = withTimeout(30_000) { available.await() }
-            val peer = withTimeout(4_000) {
-                var ip: String?
-                do {
-                    val properties = connectivity.getLinkProperties(network)
-                    val gateways = properties?.routes.orEmpty()
-                        .filter { it.isDefaultRoute }.mapNotNull { it.gateway as? Inet4Address }
-                    val addresses = (gateways + listOfNotNull(properties?.dhcpServerAddress))
-                        .mapNotNull { it.hostAddress }.filter(LocalMediaEndpoint::isPrivateIp)
-                    ip = reportedIp()?.takeIf { it in addresses } ?: addresses.firstOrNull()
-                    if (reportedIp() != null && reportedIp() !in addresses) ip = null
-                    if (ip == null) delay(150)
-                } while (ip == null)
-                checkNotNull(ip)
+            val network = withTimeoutOrNull(30_000) { available.await() }
+                ?: throw SyncFailure("Associação Wi-Fi", "tempo esgotado (30 s)")
+            val frequency = (connectivity.getNetworkCapabilities(network)?.transportInfo as? WifiInfo)
+                ?.frequency?.takeIf { it > 0 }?.let { " · ${it} MHz" }.orEmpty()
+            fun checkLink() {
+                if (link.network != network) throw SyncFailure("Ligação Wi-Fi", "rede perdida (onLost)")
             }
-            delay(2_000) // The original importer allows the glasses HTTP server to settle.
-            return block(HotspotMediaSource(peer) { path ->
-                if (link.network != network) throw IOException("wifi_lost")
-                val url = LocalMediaEndpoint.url(peer, path)
-                network.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
-            })
+            var last: HotspotRoute? = null
+            val route = withTimeoutOrNull(6_000) {
+                while (true) {
+                    checkLink()
+                    val current = HotspotRoute.read(connectivity.getLinkProperties(network), reportedIp())
+                    last = current
+                    if (current.peer != null) return@withTimeoutOrNull current
+                    delay(200)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                null
+            } ?: throw SyncFailure("Endereçamento IPv4", last?.describe() ?: "sem LinkProperties")
+            val peer = checkNotNull(route.peer)
+            val joined = SystemClock.elapsedRealtime() - started
+            onDetail("Wi-Fi associado em ${joined} ms$frequency · ${route.describe()}")
+            delay(2_000)
+            val source = HotspotMediaSource(peer, preferAqc) { path ->
+                checkLink()
+                network.openConnection(LocalMediaEndpoint.url(peer, path), Proxy.NO_PROXY) as HttpURLConnection
+            }
+            val httpStarted = SystemClock.elapsedRealtime()
+            source.awaitIndex()
+            onDetail("Wi-Fi associado em ${joined} ms$frequency · ${route.describe()} · índice ${source.indexPath} em ${SystemClock.elapsedRealtime() - httpStarted + 2_000} ms após endereçamento")
+            return block(source)
         } finally {
             runCatching { connectivity.unregisterNetworkCallback(link) }
         }
     }
+}
+
+private data class HotspotRoute(
+    val addresses: List<String>,
+    val gateway: String?,
+    val dhcp: String?,
+    val ble: String?,
+    val peer: String?,
+) {
+    fun describe() = "IPv4 ${addresses.joinToString().ifEmpty { "—" }} · gateway ${gateway ?: "—"} · " +
+        "DHCP ${dhcp ?: "—"} · BLE IP ${ble ?: "—"} · HTTP ${peer?.let { "$it:80" } ?: "—"}"
+
+    companion object {
+        fun read(properties: LinkProperties?, reported: String?): HotspotRoute {
+            val local = properties?.linkAddresses.orEmpty().filter { it.address is Inet4Address }
+            val gateway = properties?.routes.orEmpty().firstNotNullOfOrNull {
+                (it.gateway as? Inet4Address)?.hostAddress?.takeIf { _ -> it.isDefaultRoute }
+            }
+            val dhcp = properties?.dhcpServerAddress?.hostAddress
+            val ble = reported?.takeIf(LocalMediaEndpoint::isPrivateIp)
+            val peer = listOfNotNull(ble, gateway, dhcp).firstOrNull { candidate ->
+                LocalMediaEndpoint.isPrivateIp(candidate) &&
+                    local.none { it.address.hostAddress == candidate } &&
+                    properties?.routes.orEmpty().any {
+                        !it.hasGateway() && !it.isDefaultRoute &&
+                            it.matches(java.net.InetAddress.getByName(candidate))
+                    }
+            }
+            return HotspotRoute(
+                local.map { "${it.address.hostAddress}/${it.prefixLength}" },
+                gateway?.takeIf(LocalMediaEndpoint::isPrivateIp),
+                dhcp?.takeIf(LocalMediaEndpoint::isPrivateIp),
+                ble,
+                peer,
+            )
+        }
+    }
+}
+
+/** Diagnostics carry controlled labels, HTTP status and exception types, never exception messages. */
+internal class SyncFailure(val stage: String, val detail: String, cause: Exception? = null) : IOException(stage, cause)
+
+internal inline fun <T> syncStep(stage: String, block: () -> T): T = try {
+    block()
+} catch (error: kotlinx.coroutines.CancellationException) {
+    throw error
+} catch (error: SyncFailure) {
+    throw error
+} catch (error: Exception) {
+    val types = generateSequence<Throwable>(error) { it.cause }.take(4)
+        .map { it.javaClass.simpleName }.distinct().joinToString(" / ")
+    throw SyncFailure(stage, types, error)
 }
 
 internal object LocalMediaEndpoint {
@@ -101,16 +173,60 @@ internal object LocalMediaEndpoint {
 
 internal class HotspotMediaSource(
     private val ip: String,
+    private val preferAqc: Boolean = false,
     private val openConnection: (String) -> HttpURLConnection,
 ) : GlassesMediaSource {
-    override fun list(): List<RemoteMedia> {
-        val index = fetch("/files/media.config")
-        if (index != null) {
-            return index.lineSequence().mapNotNull { RemoteMedia.parse("/files/${it.trim()}", "/files/") }.toList()
+    private var readyIndex: List<RemoteMedia>? = null
+    var indexPath: String? = null
+        private set
+
+    suspend fun awaitIndex() {
+        val deadline = SystemClock.elapsedRealtime() + 30_000
+        var attempts = 0
+        while (true) {
+            attempts++
+            try {
+                readyIndex = withContext(Dispatchers.IO) { readIndex() }
+                return
+            } catch (error: SyncFailure) {
+                if (error.stage == "Ligação Wi-Fi" || SystemClock.elapsedRealtime() >= deadline ||
+                    error.detail.contains("redirecionamento")) {
+                    if (error.stage == "Ligação Wi-Fi") throw error
+                    throw SyncFailure(error.stage, "${error.detail} · $attempts tentativa(s)", error)
+                }
+                delay(if (error.detail.contains("HTTP 500")) 6_000 else 2_000)
+            }
         }
-        val aqc = fetch(AqcHotspotProtocol.FILE_LIST_PATH) ?: throw IOException("media_index")
-        val paths = runCatching { AqcHotspotProtocol.parseFileList(aqc) }.getOrNull() ?: throw IOException("media_index")
-        return paths.mapNotNull { RemoteMedia.parse("/" + it.trimStart('/'), "/storage/sd0/C/DCIM/") }
+    }
+
+    override fun list(): List<RemoteMedia> = readyIndex ?: readIndex()
+
+    private fun readIndex(): List<RemoteMedia> {
+        val plain = "/files/media.config"
+        val aqc = AqcHotspotProtocol.FILE_LIST_PATH
+        val paths = if (preferAqc) listOf(aqc, plain) else listOf(plain, aqc)
+        val failures = mutableListOf<String>()
+        for (path in paths) {
+            val (code, body) = fetch(path)
+            if (code != 200) {
+                failures += "$path HTTP $code"
+                continue
+            }
+            val text = checkNotNull(body).removePrefix("\uFEFF")
+            val items = if (path == plain) {
+                if (text.trimStart().startsWith("<") || text.trimStart().startsWith("{")) {
+                    throw SyncFailure("Índice $path", "esperada uma lista de nomes em texto")
+                }
+                text.lineSequence().mapNotNull { RemoteMedia.parse("/files/${it.trim()}", "/files/") }.toList()
+            } else {
+                val entries = runCatching { AqcHotspotProtocol.parseFileList(text) }.getOrNull()
+                    ?: throw SyncFailure("Índice $path", "JSON file_list inválido")
+                entries.mapNotNull { RemoteMedia.parse("/" + it.trimStart('/'), "/storage/sd0/C/DCIM/") }
+            }
+            indexPath = path
+            return items
+        }
+        throw SyncFailure("Índice HTTP", failures.joinToString(" · "))
     }
 
     private fun connect(path: String): HttpURLConnection {
@@ -124,36 +240,42 @@ internal class HotspotMediaSource(
         }
     }
 
-    private fun fetch(path: String): String? {
+    private fun fetch(path: String): Pair<Int, String?> = syncStep("HTTP :80 $path") {
         val connection = connect(path)
         try {
-            if (connection.responseCode in 300..399) throw IOException("redirect")
-            if (connection.responseCode != 200) return null
-            return connection.inputStream.use {
+            val code = connection.responseCode
+            if (code in 300..399) throw SyncFailure("HTTP :80 $path", "HTTP $code (redirecionamento bloqueado)")
+            code to if (code == 200) connection.inputStream.use {
                 val output = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
                     val count = it.read(buffer)
                     if (count < 0) break
-                    if (output.size() + count > 1_048_576) throw IOException("media_index_size")
+                    if (output.size() + count > 1_048_576) throw SyncFailure("Índice $path", "excede 1 MiB")
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray().decodeToString()
-            }
+            } else null
         } finally {
             connection.disconnect()
         }
     }
 
-    override fun open(item: RemoteMedia): MediaDownload {
+    override fun open(item: RemoteMedia): MediaDownload = syncStep("Transferência HTTP :80") {
         val connection = connect(item.path)
         try {
-            if (connection.responseCode != 200) throw IOException("file_http")
+            val code = connection.responseCode
+            if (code != 200) throw SyncFailure("Transferência HTTP :80", "HTTP $code")
             val length = connection.contentLengthLong
             if (length < 0 && !connection.getHeaderField("Transfer-Encoding").equals("chunked", ignoreCase = true)) {
-                throw IOException("unframed_file")
+                throw SyncFailure("Transferência HTTP :80", "sem Content-Length ou chunked")
             }
-            return MediaDownload(connection.inputStream, length, connection::disconnect)
+            val input = object : java.io.FilterInputStream(connection.inputStream) {
+                override fun read(): Int = syncStep("Leitura do ficheiro por HTTP") { super.read() }
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                    syncStep("Leitura do ficheiro por HTTP") { super.read(bytes, offset, length) }
+            }
+            MediaDownload(input, length, connection::disconnect)
         } catch (error: Exception) {
             connection.disconnect()
             throw error

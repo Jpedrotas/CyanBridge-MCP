@@ -13,7 +13,6 @@ import com.oudmon.ble.base.communication.LargeDataHandler
 import com.oudmon.ble.base.communication.bigData.resp.GlassesDeviceNotifyListener
 import com.oudmon.ble.base.communication.bigData.resp.GlassesDeviceNotifyRsp
 import java.io.File
-import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +64,9 @@ internal class MediaSession(private val context: Context) {
     var transfer by mutableStateOf("Sincronização automática desativada.")
         private set
 
+    var syncDiagnostic by mutableStateOf("")
+        private set
+
     init {
         scope.launch { local = withContext(Dispatchers.IO) { store.entries() } }
     }
@@ -96,7 +98,7 @@ internal class MediaSession(private val context: Context) {
         val waiter = pendingCredentials ?: return
         val payload = framing.accept(data) ?: return
         if (payload.size == 1 && payload[0] == 3.toByte()) {
-            waiter.completeExceptionally(TransferError("firmware_requer_ativacao"))
+            waiter.completeExceptionally(SyncFailure("Comando BLE de hotspot", "firmware respondeu com NAK 0x03"))
             return
         }
         AqcHotspotProtocol.parseHotspotAnnouncement(payload)?.let { waiter.complete(it) }
@@ -128,6 +130,7 @@ internal class MediaSession(private val context: Context) {
             var lastImported: MediaCounts? = null
             var lastSuccessful = 0L
             var nextAttempt = 0L
+            var consecutiveFailures = 0
             var nextBattery = 0L
             var manual = false
             var captureAt: Long? = null
@@ -157,13 +160,19 @@ internal class MediaSession(private val context: Context) {
                             lastImported = current
                             lastSuccessful = SystemClock.elapsedRealtime()
                             nextAttempt = 0L
+                            consecutiveFailures = 0
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
-                            val stage = (error as? TransferError)?.stage ?: "transferencia"
-                            transfer = "Sincronização interrompida ($stage)."
-                            Log.w("HeyCyanMedia", "Falha na etapa $stage: ${error.javaClass.simpleName}")
-                            nextAttempt = SystemClock.elapsedRealtime() + 30_000
+                            val failure = error as? SyncFailure
+                            val stage = failure?.stage ?: "Armazenamento local"
+                            val detail = failure?.detail ?: localFailureDetail(error)
+                            val seconds = (30 shl consecutiveFailures.coerceAtMost(3)).coerceAtMost(180)
+                            consecutiveFailures++
+                            transfer = "Sincronização interrompida · $stage · $detail."
+                            Log.w("HeyCyanMedia", "$stage · $detail")
+                            nextAttempt = SystemClock.elapsedRealtime() + seconds * 1_000L
+                            if (automatic) transfer += " Nova tentativa automática em $seconds s."
                         } finally {
                             syncing = false
                             if (isActive) local = withContext(Dispatchers.IO) { store.entries() }
@@ -196,6 +205,7 @@ internal class MediaSession(private val context: Context) {
         counts = null
         battery = null
         available = emptyList()
+        syncDiagnostic = ""
     }
 
     fun close() {
@@ -213,11 +223,28 @@ internal class MediaSession(private val context: Context) {
 
     private suspend fun import(device: NearbyGlasses, sdk: LargeDataHandler): Int {
         var modeSent = false
+        syncDiagnostic = ""
+        val versions = CompletableDeferred<Pair<String?, String?>>()
+        syncStep("Consulta BLE do firmware") {
+            sdk.syncDeviceInfo { _, reply -> versions.complete(reply?.firmwareVersion to reply?.wifiFirmwareVersion) }
+        }
+        val (bleVersion, wifiVersion) = withTimeoutOrNull(1_500) { versions.await() } ?: (null to null)
+        val isC11 = listOf(bleVersion, wifiVersion).any {
+            it?.trim()?.startsWith("C11M10A", ignoreCase = true) == true
+        }
+        val preferAqc = listOf(bleVersion, wifiVersion).any(AqcHotspotProtocol::isAqcFirmware)
+        val command = if (isC11) AqcHotspotProtocol.TRANSFER_MODE_HOTSPOT_24GHZ
+            else AqcHotspotProtocol.TRANSFER_MODE_HOTSPOT
+        val firmware = "BLE ${safeFirmware(bleVersion)} · Wi-Fi ${safeFirmware(wifiVersion)}"
         val ip = java.util.concurrent.atomic.AtomicReference<String?>()
+        val wifiEvent = java.util.concurrent.atomic.AtomicReference<GlassesWifiNotify.WifiError?>()
         val listener = object : GlassesDeviceNotifyListener() {
             override fun parseData(cmdType: Int, response: GlassesDeviceNotifyRsp) {
-                val notify = GlassesWifiNotify.parse(response.loadData)
-                if (notify is GlassesWifiNotify.GlassesIp) ip.set(notify.ip)
+                when (val notify = GlassesWifiNotify.parse(response.loadData)) {
+                    is GlassesWifiNotify.GlassesIp -> ip.set(notify.ip)
+                    is GlassesWifiNotify.WifiError -> wifiEvent.set(notify)
+                    else -> Unit
+                }
             }
         }
         val announcement = CompletableDeferred<AqcHotspotProtocol.HotspotCredentials>()
@@ -227,48 +254,53 @@ internal class MediaSession(private val context: Context) {
         try {
             transfer = "A ativar o Wi-Fi local dos óculos…"
             modeSent = true
-            sdk.glassesControl(AqcHotspotProtocol.TRANSFER_MODE_HOTSPOT) { _, reply ->
-                if (HeyCyanSyncChecks.busyWork(reply.dataType, reply.errorCode, reply.workTypeIng) != null) {
-                    announcement.completeExceptionally(TransferError("oculos_ocupados"))
+            syncStep("Comando BLE de hotspot") {
+                sdk.glassesControl(command) { _, reply ->
+                    val busy = HeyCyanSyncChecks.busyWork(reply.dataType, reply.errorCode, reply.workTypeIng)
+                    if (busy != null) announcement.completeExceptionally(SyncFailure("Comando BLE de hotspot", "óculos ocupados"))
                 }
             }
-            val credentials = try {
-                withTimeoutOrNull(3_000) { announcement.await() }
-            } catch (error: TransferError) {
+            val announced = try {
+                withTimeoutOrNull(6_000) { announcement.await() }
+            } catch (error: SyncFailure) {
                 modeSent = false
                 throw error
-            } ?: AqcHotspotProtocol.HotspotCredentials(
+            }
+            val credentials = announced ?: AqcHotspotProtocol.HotspotCredentials(
                 AqcHotspotProtocol.hotspotSsid(device.name, device.address), AqcHotspotProtocol.HOTSPOT_PASSWORD,
             )
+            val credentialSource = if (announced != null) "SSID e chave recebidos por BLE"
+                else "sem anúncio BLE válido em 6 s · parâmetros derivados"
+            val summary = "$firmware · hotspot ${if (isC11) "2,4 GHz pedido" else "banda do firmware"} · $credentialSource"
+            syncDiagnostic = summary
             transfer = "A ligar ao hotspot. Confirme no Android se for solicitado."
-            return try {
-                hotspot.use(credentials, ip::get) { source ->
-                    transfer = "A consultar os ficheiros dos óculos…"
-                    withContext(Dispatchers.IO) {
-                        var lastProgress = 0L
-                        store.reconcile(device.address, source, onListed = { items ->
-                            withContext(Dispatchers.Main.immediate) { available = items.map(RemoteMedia::name) }
-                        }, onCommitted = { file ->
-                            withContext(Dispatchers.Main.immediate) { onCommitted(file) }
-                        }) { name, copied, total ->
-                            val now = SystemClock.elapsedRealtime()
-                            if (copied == 0L || now - lastProgress >= 250) {
-                                lastProgress = now
-                                withContext(Dispatchers.Main.immediate) {
-                                    transfer = if (total > 0) "$name · ${100 * copied / total}%"
-                                    else "$name · ${copied / 1024} KiB"
-                                }
+            return hotspot.use(credentials, ip::get, preferAqc, onDetail = {
+                syncDiagnostic = "$summary\n$it"
+                transfer = "A consultar os ficheiros dos óculos…"
+            }) { source ->
+                transfer = "A consultar os ficheiros dos óculos…"
+                withContext(Dispatchers.IO) {
+                    var lastProgress = 0L
+                    store.reconcile(device.address, source, onListed = { items ->
+                        withContext(Dispatchers.Main.immediate) { available = items.map(RemoteMedia::name) }
+                    }, onCommitted = { file ->
+                        withContext(Dispatchers.Main.immediate) { onCommitted(file) }
+                    }) { name, copied, total ->
+                        val now = SystemClock.elapsedRealtime()
+                        if (copied == 0L || now - lastProgress >= 250) {
+                            lastProgress = now
+                            withContext(Dispatchers.Main.immediate) {
+                                transfer = if (total > 0) "$name · ${100 * copied / total}%"
+                                else "$name · ${copied / 1024} KiB"
                             }
                         }
                     }
                 }
-            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
-                throw TransferError("wifi_tempo_esgotado")
-            } catch (error: IOException) {
-                val stage = error.message?.takeIf { it in knownStages } ?: "leitura_local"
-                throw TransferError(stage)
             }
         } finally {
+            wifiEvent.get()?.let {
+                syncDiagnostic += "\nEvento BLE de Wi-Fi ${it.code} · motivo ${it.reason ?: "—"}"
+            }
             pendingCredentials = null
             announcement.cancel()
             sdk.removeOutDeviceListener(7108)
@@ -276,13 +308,18 @@ internal class MediaSession(private val context: Context) {
         }
     }
 
-    private class TransferError(val stage: String) : IOException(stage)
+    private fun safeFirmware(version: String?): String =
+        version?.trim()?.takeIf { it.matches(Regex("[A-Za-z0-9._-]{1,48}")) } ?: "desconhecido"
+
+    private fun localFailureDetail(error: Exception): String = when (error.message) {
+        "size" -> "tamanho inválido"
+        "storage" -> "falha ao criar diretório"
+        "incomplete" -> "ficheiro incompleto"
+        "commit" -> "falha ao concluir gravação"
+        else -> error.javaClass.simpleName
+    }
 
     companion object {
         private val transferLock = Mutex()
-        private val knownStages = setOf(
-            "wifi_lost", "wifi_unavailable", "media_index", "media_index_size", "redirect", "file_http",
-            "unframed_file", "size", "storage", "incomplete", "commit",
-        )
     }
 }

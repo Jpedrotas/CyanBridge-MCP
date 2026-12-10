@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
                                     Button(onClick = media::request) { Text("Sincronizar agora") }
                                     TextButton(onClick = glasses::disconnect) { Text("Desligar BLE") }
                                     Text(media.transfer)
+                                    if (media.syncDiagnostic.isNotEmpty()) Text(media.syncDiagnostic)
                                 }
                                 if (media.available.isNotEmpty()) item { Text("Disponíveis nos óculos") }
                                 items(media.available) { name -> Text(name) }

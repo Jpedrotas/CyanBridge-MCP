@@ -95,6 +95,24 @@ class MediaImportTest {
     }
 
     @Test
+    fun reportsBothIndexStatusesAndSuppressesExceptionMessages() {
+        val missing = HotspotMediaSource("192.168.4.1") { path ->
+            FakeHttp(if (path == "/files/media.config") 500 else 404)
+        }
+        val indexError = assertThrows(SyncFailure::class.java) { missing.list() }
+        assertEquals("Índice HTTP", indexError.stage)
+        assertTrue(indexError.detail.contains("/files/media.config HTTP 500"))
+        assertTrue(indexError.detail.contains("vf_list.txt HTTP 404"))
+
+        val stopped = HotspotMediaSource("192.168.4.1") {
+            throw java.net.ConnectException("sample private data")
+        }
+        val httpError = assertThrows(SyncFailure::class.java) { stopped.list() }
+        assertEquals("HTTP :80 /files/media.config", httpError.stage)
+        assertEquals("ConnectException", httpError.detail)
+    }
+
+    @Test
     fun reassemblesAndChecksCrcOfSplitTransferReply() {
         val frame = byteArrayOf(0xbc.toByte(), 0x41, 1, 0, 0xff.toByte(), 0x41, 3)
         val parser = HotspotAnnouncementFrames()

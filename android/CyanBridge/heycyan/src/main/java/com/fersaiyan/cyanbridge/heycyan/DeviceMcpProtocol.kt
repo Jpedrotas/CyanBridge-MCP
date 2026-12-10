@@ -142,7 +142,7 @@ internal class DeviceMcpProtocol(
     }
 
     companion object {
-        private const val WIDGET_URI = "ui://cyanbridge/photo-v1.html"
+        private const val WIDGET_URI = "ui://cyanbridge/photo-v2.html"
         private val supported = setOf("2025-11-25", "2025-06-18", "2025-03-26")
 
         private fun schema(name: String, description: String, properties: JsonObject = buildJsonObject {},

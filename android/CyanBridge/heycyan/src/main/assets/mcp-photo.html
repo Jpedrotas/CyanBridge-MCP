@@ -8,22 +8,52 @@
   body { margin: 0; }
   img { display: block; max-width: 100%; max-height: 65vh; margin: auto; }
   img[hidden] { display: none; }
+  button { margin: 0.5rem; }
 </style>
 <p id="status">A aguardar a fotografia…</p>
 <img id="photo" alt="Fotografia original do catálogo CyanBridge" hidden>
+<button id="display" type="button" hidden>Ver em ecrã inteiro</button>
 <script>
   const send = (message) => parent.postMessage({jsonrpc: "2.0", ...message}, "*");
   const photo = document.getElementById("photo");
   const status = document.getElementById("status");
   const mimeTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+  const display = document.getElementById("display");
   let ready = false;
+  let mode = "inline";
+  let available = [];
+  let requestId = 1;
+  let pending = null;
+
+  function update(context = {}) {
+    if (context.displayMode === "inline" || context.displayMode === "fullscreen") mode = context.displayMode;
+    if (Array.isArray(context.availableDisplayModes)) available = context.availableDisplayModes;
+    const target = mode === "fullscreen" ? "inline" : "fullscreen";
+    display.hidden = !available.includes(target);
+    display.textContent = target === "fullscreen" ? "Ver em ecrã inteiro" : "Voltar à conversa";
+    display.disabled = pending !== null;
+  }
+
+  display.addEventListener("click", () => {
+    const target = mode === "fullscreen" ? "inline" : "fullscreen";
+    if (!ready || pending !== null || !available.includes(target)) return;
+    pending = ++requestId;
+    update();
+    send({id: pending, method: "ui/request-display-mode", params: {mode: target}});
+  });
   addEventListener("message", ({source, data}) => {
     if (source !== parent || !data || data.jsonrpc !== "2.0") return;
     if (data.id === 1 && data.result?.protocolVersion === "2026-01-26" && !ready) {
       ready = true;
+      update(data.result.hostContext);
       send({method: "ui/notifications/initialized"});
     }
     if (!ready) return;
+    if (data.method === "ui/notifications/host-context-changed") update(data.params);
+    if (pending !== null && data.id === pending && (data.result || data.error)) {
+      pending = null;
+      update({displayMode: data.result?.mode});
+    }
     if (data.method === "ui/resource-teardown") {
       photo.removeAttribute("src");
       send({id: data.id, result: {}});
@@ -48,7 +78,7 @@
   send({id: 1, method: "ui/initialize", params: {
     protocolVersion: "2026-01-26",
     appInfo: {name: "CyanBridge photo", version: "1.0.0"},
-    appCapabilities: {}
+    appCapabilities: {availableDisplayModes: ["inline", "fullscreen"]}
   }});
 </script>
 </html>
